@@ -26,19 +26,8 @@ jobs:
     timeout-minutes: 360
 
     steps:
-      - name: Checkout BC fallback version
-        if: inputs.device == 'iPhone 15 or older (BC fallback)'
+      - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          repository: mianmuhammadse/nxnative
-          ref: d158df611bf2f3fa315c4f16585575cdfdb2a1d3
-
-      - name: Checkout standard nxnative version
-        if: inputs.device == 'iPhone 15 Pro/Pro Max or newer (standard)'
-        uses: actions/checkout@v4
-        with:
-          repository: seedds/nxnative
-          ref: main
 
       - name: Select Xcode 27.2 and verify toolchain
         shell: bash
