@@ -2164,6 +2164,19 @@ def rewrite(py, repo, exe_dir, out, env, logs, g, provisional=False):
     mods = g.modules_in(exe_dir)   # a version may lack a module of the profile another version has (game.py build_modules)
     manifest = nro_dir / 'nro.tsv'
     src = {m: exe_dir / m for m in mods} | nros
+    # Switchable ExeFS code mods (dm/tools/exefs_mods.py, --exefs-mods): an always-on mod is patched into the module the rewriter takes; a switchable one (dm_toggle.txt: a launcher
+    # setting's value) makes copies, rewritten as <module><letters> (maina, mainab), all embedded; the host maps the one for the settings at Play (loader.c code_mods). A copy keeps
+    # its module's build ID, so the profile's cuts apply to each
+    emods = [d for d in (env.get('DM_EXEFS_MODS') or '').split(os.pathsep) if d]
+    efp, cplan, vmod = '', None, {}   # vmod: copy name -> the module it is a copy of
+    if emods:
+        import exefs_mods
+        try: cplan = exefs_mods.plan(emods, {m: exe_dir / m for m in mods}, out.with_name(out.name + '.exefs_mods'))
+        except ValueError as e: raise BuildError(f'ExeFS mods: {e}') from None
+        src.update(cplan.base); efp = cplan.fingerprint
+        for m, letters, f in cplan.variants: src[m + letters] = f; vmod[m + letters] = m
+        for l in cplan.lines: PROG.say(f'ExeFS mod: {l}')
+        if not cplan.mods: PROG.say(f'ExeFS mods: none for this build in {", ".join(emods)}')
     names = list(src)
     kf = out.with_name(out.name + '.key')
     # the repository profile's build rows decide which builds the rewriter treats as the game's own (SDK-wide function patches skip those), so they are inputs too
@@ -2172,7 +2185,7 @@ def rewrite(py, repo, exe_dir, out, env, logs, g, provisional=False):
     exefs_files, exefs_entries = exefs_patch.folder_fingerprint_inputs(env.get('DM_EXEFS_PATCHES'))
     key = fingerprint(('files', [repo / 'dm/tools' / f for f in ('patch_nso.py', 'exefs_patch.py', 'jump_solver.py', 'nso.py', 'mod_layout.py', 'nso_code.py', 'nso_asm.py', 'nso_syms.py', 'nso_match.py', 'ue_cvar.py', 'ue_malloc.py', 'ue_region.py', 'ue_ring.py', 'snowdrop_pools.py', 'monolith_region.py', 'loader_census.py', 'fps_target.py', 'monolith_fps.py', 'ue_fixed_rate.py', 'unity_fps.py', 'unity_bucket.py')] + patch_files(repo, exe_dir, mods, env.get('DM_GAME')) + list(src.values()) + ([manifest] if manifest.is_file() else [])), names, capstone.__version__,
                       {k: env.get(k) for k in ('DM_PATCH_FRONT', 'DM_GAME', 'DM_EXEFS_PATCHES')}, own,
-                      ('files', exefs_files), exefs_entries)
+                      ('files', exefs_files), exefs_entries, *((efp,) if efp else ()))   # code mods count only when there are some: other builds keep their key
     if rewrite_outputs_complete(out, names, manifest.is_file()) and reused(kf, key) is not None:
         PROG.end(f'{", ".join(mods)}{f" and {len(nros)} NROs" if nros else ""}, reused (inputs unchanged)')
         return g
@@ -2182,10 +2195,13 @@ def rewrite(py, repo, exe_dir, out, env, logs, g, provisional=False):
     cores = max(2, os.cpu_count() or 4)
     jobs = max(1, min(cores, 2 * cores // max(1, len(names))))   # patch_nso.py workers per module, so parallel rewrites don't oversubscribe
     rewrite_env = dict(env, DM_REWRITE_J=str(workers if workers is not None else jobs))
+    def outdir(m):   # a code mod's copy: rewritten as its module (its cuts are the module's) in a folder of its own, renamed when done
+        return tmp / f'.copy_{m}' if m in vmod else tmp
+    for v in vmod: outdir(v).mkdir(parents=True, exist_ok=True)
     try:
         proc_group.run_parallel(
             names, cores,
-            lambda m: [str(py), str(repo / 'dm/tools/patch_nso.py'), str(src[m]), str(tmp), m],
+            lambda m: [str(py), str(repo / 'dm/tools/patch_nso.py'), str(src[m]), str(outdir(m)), vmod.get(m, m)],
             lambda m: logs / f'rewrite_{m}.log',
             env=rewrite_env, tool='patch_nso.py',
             on_done=lambda done: PROG.set(done=done),
@@ -2197,6 +2213,11 @@ def rewrite(py, repo, exe_dir, out, env, logs, g, provisional=False):
         why = (f'patch_nso.py exit code {e.returncode} on {e.item}' if e.returncode
                else f'patch_nso.py exited on {e.item}, but {proc_group.describe(e.stragglers)} still ran {e.drain:g} s later and was stopped: what it writes may be incomplete')
         raise BuildError(f'{why} (full output: {e.log})') from None
+    for v, m in vmod.items():   # <module>.* of a copy's folder -> <copy>.*
+        for f in outdir(v).iterdir():
+            if f.name.startswith(m + '.'): f.rename(tmp / (v + f.name[len(m):]))
+        rmtree(outdir(v))
+    if cplan: exefs_mods.write_table(cplan, tmp)   # code_mods.tsv and the switchable mods' romfs (build_ipa.sh puts them in the app)
     missing = missing_rewrite_outputs(tmp, names, manifest.is_file())
     if missing:
         PROG.end(ok=False)
@@ -4046,6 +4067,8 @@ def parse_args(argv):
     ap.add_argument('--acnh-speedfix', type=Path, metavar='DIR', help='opt in to Animal Crossing 60 fps on iOS using a checkout of tmouh/acnh-60fps v1.4.6')
     ap.add_argument('--romfs-overlay', action='append', metavar='DIR', help='iOS: mod folder(s) of game files (each a RomFS root, as DM_ROMFS_OVERLAY takes one) packed into the app and layered over its RomFS, in priority order: the first wins (repeatable or :-separated)')
     ap.add_argument('--exefs-patches', action='append', metavar='DIR', help='folder(s) of Atmosphère/IPSwitch ExeFS code patches (*.ips, *.pchtxt) to bake into modules before rewriting, in priority order (repeatable or :-separated; default: EXEFS_PATCHES / DM_EXEFS_PATCHES)')
+    ap.add_argument('--exefs-mods', action='append', metavar='DIR', help='folder(s) of ExeFS code mods (dm/tools/exefs_mods.py): <mod>/exefs/<build ID>.ips | .pchtxt; a mod with dm_toggle.txt '
+                    '(<VAR>=<value>) is switchable from the launcher (each combination is embedded, the host maps the one picked at Play), one without it is always on (repeatable or :-separated)')
     ap.add_argument('--platform', choices=('ios', 'mac', 'mac-app'), help='ios = the IPA (or the Xcode project); mac = for development: build only what running the game on this Mac needs (the Mac shaders and the Mac host, '
                     'no iOS shaders, Xcode project or IPA), keep the extracted files and print the command that runs the game; mac-app = what mac builds, then a self-contained, double-clickable '
                     'Mac app of the game (default: <game name>.app in the NSP folder, -o names another) (default: the PLATFORM setting, ios)')
@@ -4373,6 +4396,13 @@ def _main(args, cleanup):
         say(f'ExeFS code patches: {exefs_spec}')
     else:
         env.pop('DM_EXEFS_PATCHES', None)
+    emods = [str(Path(d).expanduser().resolve()) for item in (getattr(args, 'exefs_mods', None) or []) for d in exefs_patch.split_dirs(item)]
+    for d in emods:
+        if not Path(d).is_dir(): raise BuildError(f'--exefs-mods folder does not exist: {d}')
+    if emods and speedfix is not None:
+        raise BuildError('--exefs-mods cannot be combined with --acnh-speedfix: the 60 fps variant rewrites main alone, and a code mod\'s copy of main would run without it')
+    if emods: env['DM_EXEFS_MODS'] = os.pathsep.join(emods); say(f'ExeFS code mods: {", ".join(emods)}')
+    else: env.pop('DM_EXEFS_MODS', None)
     overlay_spec = resolve_romfs_overlays(romfs_overlay)
     if overlay_spec: say(f'mod folders packed into the app: {overlay_spec}')
     want = args.title_id or TITLE_ID

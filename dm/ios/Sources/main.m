@@ -246,7 +246,10 @@ static int boot_env(void) {
     if ([fm fileExistsAtPath:pso]) setenv("DM_PSO_BUNDLE", pso.fileSystemRepresentation, 0);
     chdir(doc.fileSystemRepresentation);
     g_argv[0] = strdup("dmhost"); g_argv[1] = strdup(dm.fileSystemRepresentation); g_argc = 2;
-    dm_host_preload_start(g_argc, g_argv);   // Module tables / relocation / takeover run early in the background, in parallel with UIKit startup (and the launcher: the settings it sets are read when the game starts)
+    // Module tables / relocation / takeover run early in the background, in parallel with UIKit startup (and the launcher: the settings it sets are read when the game starts). Not in an
+    // app with switchable code mods (loader.c code_mods): which copy of a module is mapped follows the launcher's settings, so the modules load after Play
+    if ([fm fileExistsAtPath:[dm stringByAppendingPathComponent:@"code_mods.tsv"]]) fprintf(stderr, "boot: code mods in this app: the modules load after the launcher\n");
+    else dm_host_preload_start(g_argc, g_argv);
     return 1;
 }
 

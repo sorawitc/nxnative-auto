@@ -31341,6 +31341,14 @@ static void present_shape(id<MTLTexture> src, const int crop[4], double *w, doub
     v = atomic_load(&g_layer_shape);
     *w = v ? (double)(uint32_t)v : 1920; *h = v ? (double)(v >> 32) : 1080;
 }
+// Stretch (the iOS front end with Ultrawide, front_ios.m): the picture covers the whole canvas, its shape changed. For a game whose code mod widens its 3D view to the screen's shape
+// inside its 16:9 picture (ACNH's ultrawide mod, as emulators' "stretch to window" shows it); without such a mod the picture would only look wider
+static _Atomic int g_present_stretch;
+void mtl_present_stretch(int on) { atomic_store(&g_present_stretch, on); }
+static MTLViewport present_fit(id<MTLTexture> src, const int crop[4], double dw, double dh) {
+    if (atomic_load_explicit(&g_present_stretch, memory_order_relaxed)) return (MTLViewport){0, 0, dw, dh, 0, 1};
+    double w, h; present_shape(src, crop, &w, &h); return present_viewport(w, h, dw, dh);
+}
 // The valid source rectangle of a present (x, y, width, height; the crop of nvnWindowSetCrop, zero = the whole texture); 0 when it lies outside the texture
 static int present_crop_rect(id<MTLTexture> src, const int crop[4], NSUInteger r[4]) {
     r[0] = 0; r[1] = 0; r[2] = src.width; r[3] = src.height;
@@ -31353,9 +31361,8 @@ static int present_crop_rect(id<MTLTexture> src, const int crop[4], NSUInteger r
 }
 static int present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst, const int crop[4]) {
     NSUInteger r[4]; if (!present_crop_rect(src, crop, r)) return 0;
-    double dw = dst.width, dh = dst.height, pw, ph;
-    present_shape(src, crop, &pw, &ph);
-    MTLViewport vp = present_viewport(pw, ph, dw, dh);
+    double dw = dst.width, dh = dst.height;
+    MTLViewport vp = present_fit(src, crop, dw, dh);
     NSUInteger cx = r[0], cy = r[1], cw = r[2], ch = r[3];
     static uint64_t last_crop[8]; uint64_t meta[8] = {src.width, src.height, cx, cy, cw, ch, dst.width, dst.height};
     if (memcmp(meta, last_crop, sizeof meta)) { memcpy(last_crop, meta, sizeof meta);
@@ -31766,9 +31773,8 @@ static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MT
     NSUInteger r[4]; if (!present_crop_rect(src, crop, r)) return 0;
     int route = present_route(src.pixelFormat, dst.pixelFormat);   // from the window's format: after MetalFX the picture is in the scaler's output format
     id<MTLRenderPipelineState> ps = present_pipeline(dst.pixelFormat, route);
-    double dw = dst.width, dh = dst.height, pw, ph;
-    present_shape(src, crop, &pw, &ph);
-    MTLViewport vp = present_viewport(pw, ph, dw, dh);
+    double dw = dst.width, dh = dst.height;
+    MTLViewport vp = present_fit(src, crop, dw, dh);
     int full = vp.originX == 0 && vp.originY == 0 && vp.width == dw && vp.height == dh;
     int flipped = t_present_origin_ll, wrote = 0;
     static int direct_ok = -1; if (direct_ok < 0) { const char *e = getenv("DM_FX_DIRECT"); direct_ok = !(e && !strcmp(e, "0")); }

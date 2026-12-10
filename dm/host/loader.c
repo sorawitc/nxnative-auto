@@ -499,8 +499,68 @@ static int parse_hex_bytes(const char *s, uint8_t *out, size_t n) {
     return 1;
 }
 
+// The file name of a module's sections and tables: a switchable code mod's copy (code_mods_pick), else the module's own
+#define MFILE(m) ((m)->file[0] ? (m)->file : (m)->name)
+// Switchable code mods (dm/tools/exefs_mods.py; the launcher's settings turn them on). The app carries each module they patch once per combination of them (gen_embed.py sections
+// __dm<module><letters>x0 ..., tables <module><letters>.fixups.tsv ...), and code_mods.tsv beside the tables lists them: "mod <letter> <VAR>=<value> <romfs folder> <name>" (letter -
+// and VAR - for an always-on mod) and "variant <module> <letters>". A mod is on when the setting has its value at Play: the iPhone maps the module's code from the signed app and
+// cannot change it later, so main.m loads the modules after the launcher when the app has code mods (no early preload). Each module takes the copy of exactly the mods that are on
+// among those that patch it; the romfs folders of the mods that are on go in front of DM_ROMFS_OVERLAY, served over the game's files (hle_fs.c)
+static struct { char letter, var[48], val[32], romfs[256], name[96]; int on; } g_cm[32];
+static int g_ncm;
+static struct { char module[16], letters[28]; } g_cmv[64];
+static int g_ncmv;
+static void code_mods_load(const char *dir) {
+    char path[1024], line[600], romfs[2048] = ""; snprintf(path, sizeof path, "%s/code_mods.tsv", dir);
+    g_ncm = g_ncmv = 0;
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    while (fgets(line, sizeof line, f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        char *t[6] = {0}; int n = 0; for (char *s = line, *e; s && n < 6; s = e ? e + 1 : NULL) { e = strchr(s, '\t'); if (e) *e = 0; t[n++] = s; }
+        if (n >= 5 && !strcmp(t[0], "mod") && g_ncm < (int)(sizeof g_cm / sizeof *g_cm)) {
+            __typeof__(g_cm[0]) *c = &g_cm[g_ncm++];
+            memset(c, 0, sizeof *c);
+            c->letter = strcmp(t[1], "-") ? t[1][0] : 0;
+            char *eq = strchr(t[2], '=');
+            if (eq) { *eq = 0; strlcpy(c->var, t[2], sizeof c->var); strlcpy(c->val, eq + 1, sizeof c->val); }
+            if (strcmp(t[3], "-")) snprintf(c->romfs, sizeof c->romfs, "%s/%s", dir, t[3]);
+            strlcpy(c->name, t[4], sizeof c->name);
+            const char *now = c->var[0] ? getenv(c->var) : NULL;
+            c->on = !c->letter || (now && !strcmp(now, c->val));
+            if (!c->letter) LOG("code mod %s: always on", c->name);
+            else LOG("code mod %s: %s (on with %s=%s; the setting is %s)", c->name, c->on ? "on" : "off", c->var, c->val, now && *now ? now : "unset");
+            if (c->on && c->romfs[0]) { if (romfs[0]) strlcat(romfs, ":", sizeof romfs); strlcat(romfs, c->romfs, sizeof romfs); }
+        } else if (n >= 3 && !strcmp(t[0], "variant") && g_ncmv < (int)(sizeof g_cmv / sizeof *g_cmv)) {
+            strlcpy(g_cmv[g_ncmv].module, t[1], sizeof g_cmv[0].module); strlcpy(g_cmv[g_ncmv].letters, t[2], sizeof g_cmv[0].letters); g_ncmv++;
+        }
+    }
+    fclose(f);
+    if (romfs[0]) {   // the mods' files first: their code expects them, then whatever overlay the app or the player set
+        const char *was = getenv("DM_ROMFS_OVERLAY"); char both[4096];
+        snprintf(both, sizeof both, "%s%s%s", romfs, was && *was ? ":" : "", was && *was ? was : "");
+        setenv("DM_ROMFS_OVERLAY", both, 1); LOG("code mods: their game files served over the game's: %s", romfs);
+    }
+}
+static void code_mods_pick(module_t *m) {
+    m->file[0] = 0;
+    char want[28] = ""; int k = 0;
+    for (int i = 0; i < g_ncm; i++) {   // the mods that are on among those with a copy of this module, in letter order (the table lists them so)
+        if (!g_cm[i].letter || !g_cm[i].on) continue;
+        int patches = 0; for (int v = 0; v < g_ncmv; v++) if (!strcmp(g_cmv[v].module, m->name) && strchr(g_cmv[v].letters, g_cm[i].letter)) patches = 1;
+        if (patches && k < (int)sizeof want - 1) want[k++] = g_cm[i].letter;
+    }
+    want[k] = 0;
+    if (!k) return;
+    for (int v = 0; v < g_ncmv; v++) if (!strcmp(g_cmv[v].module, m->name) && !strcmp(g_cmv[v].letters, want)) {
+        snprintf(m->file, sizeof m->file, "%s%s", m->name, want);
+        LOG("code mods: %s is mapped from its copy %s", m->name, m->file);
+        return;
+    }
+    LOG("[RED] code mods: no copy of %s with mods %s in this app (code_mods.tsv); the module without them", m->name, want);
+}
 static void read_layout(module_t *m, const char *dir) {
-    char path[1024]; snprintf(path, sizeof path, "%s/%s.fixups.tsv", dir, m->name);
+    char path[1024]; snprintf(path, sizeof path, "%s/%s.fixups.tsv", dir, MFILE(m));
     FILE *f = fopen(path, "r");
     if (!f) die("open %s", path);
     static const char *kn[KEY_N] = {"K18", "KTLS", "KTLR", "KGATE"};
@@ -719,7 +779,7 @@ static void install_key_page(module_t *m) {
 }
 
 static void register_gates(module_t *m, const char *dir) {
-    char path[1024], line[256]; snprintf(path, sizeof path, "%s/%s.gates.tsv", dir, m->name);
+    char path[1024], line[256]; snprintf(path, sizeof path, "%s/%s.gates.tsv", dir, MFILE(m));
     FILE *f = fopen(path, "r");
     int ng = 0;
     if (f) {
@@ -1108,7 +1168,7 @@ static int nro_pieces(const char *name, const uint8_t **x0, unsigned long *z0, c
 static void map_image(module_t *m, const char *dir) {
     (void)dir;
     char sx0[17], sx1[17], dm[17]; const char *g = embed_tag();
-    snprintf(sx0, sizeof sx0, "__dm%s%sx0", g, m->name); snprintf(sx1, sizeof sx1, "__dm%s%sx1", g, m->name); snprintf(dm, sizeof dm, "__DM%s%sW", g, m->name);
+    snprintf(sx0, sizeof sx0, "__dm%s%sx0", g, MFILE(m)); snprintf(sx1, sizeof sx1, "__dm%s%sx1", g, MFILE(m)); snprintf(dm, sizeof dm, "__DM%s%sW", g, MFILE(m));
     unsigned long z0 = 0, zw = 0, z1 = 0;
     const uint8_t *x0 = NULL, *w = NULL, *x1 = NULL;
     if (m->nro) { if (!nro_pieces(m->name, &x0, &z0, &w, &zw, &x1, &z1)) die("NRO %s: not in the embedded NRO table (__DATA,__dm_nro_tab)", m->name); }
@@ -1117,7 +1177,7 @@ static void map_image(module_t *m, const char *dir) {
     // The back patch area (patch_nso.py TWO) is a fourth section, __dm<name>x2; NROs never have one (nro_pieces holds three pieces)
     unsigned long z2 = 0; const uint8_t *x2 = NULL;
     if (m->back_len) {
-        char sx2[17]; snprintf(sx2, sizeof sx2, "__dm%s%sx2", g, m->name);
+        char sx2[17]; snprintf(sx2, sizeof sx2, "__dm%s%sx2", g, MFILE(m));
         if (m->nro || !(x2 = getsectiondata(IMAGE_MH, "__TEXT", sx2, &z2)) || z2 != m->back_len || ((uintptr_t)x2 & 0x3FFF)) die("embedded back patch area %s missing or wrong", sx2);
     }
     // Patch area before the base (patch_off < 0): W ends at the end of data (FILE_IMAGE_LEN); bss and the key page are zero pages from vm_allocate and are not in the executable
@@ -1171,7 +1231,7 @@ static void mod_span_init(int n) {
         uint64_t pre = m->patch_off < 0 ? (uint64_t)-m->patch_off : 0, img;
         if (m->patch_off < 0) img = m->image_size;
         else {
-            char path[1024]; snprintf(path, sizeof path, "%s/%s.patched.bin", m->dir, m->name);
+            char path[1024]; snprintf(path, sizeof path, "%s/%s.patched.bin", m->dir, MFILE(m));
             struct stat st;
             if (stat(path, &st) || st.st_size <= 0) continue;
             img = ((uint64_t)st.st_size + 0x3FFFull) & ~0x3FFFull;
@@ -1229,7 +1289,7 @@ static void undo_alias_cuts(module_t *m) {
 // Seal the code area immediately after copying into anonymous pages (16 KB pages): [0, text_end) and the patch area are read-only+execute, and from then on any write to the code area crashes on the spot;
 // what lies between (ro and data on the same page can only go together) is writable
 static void map_image(module_t *m, const char *dir) {
-    char path[1024]; snprintf(path, sizeof path, "%s/%s.patched.bin", dir, m->name);
+    char path[1024]; snprintf(path, sizeof path, "%s/%s.patched.bin", dir, MFILE(m));
     size_t sz; uint8_t *raw = slurp(path, &sz);
     if (m->patch_off < 0) {
         // Patch area before the base: file = the first part of the image (text + ro + data) + patch area; bss and the key page are anonymous zero pages. The gap from the patch area's end to the base is left inaccessible (PROT_NONE)
@@ -1288,12 +1348,13 @@ void load_modules(const char *dir, const char **names, int n) {
     uint64_t t0 = now_ns(), tm = 0, tp = 0, tg = 0, tr = 0, t;
     FILE *nros = open_nros(dir);
     allocate_modules(n, nros);
+    code_mods_load(dir);
     for (int i = 0; i < n; i++) {
         module_t *m = &g_mod[i];
         // "<folder>/<name>": a module from another folder (a mod's code plugin), else one of the module folder
         const char *sl = strrchr(names[i], '/');
         if (sl) { char *d = strndup(names[i], (size_t)(sl - names[i])); if (!d) die("module folder"); m->dir = d; strlcpy(m->name, sl + 1, sizeof m->name); }
-        else { m->dir = g_module_dir; strlcpy(m->name, names[i], sizeof m->name); }
+        else { m->dir = g_module_dir; strlcpy(m->name, names[i], sizeof m->name); code_mods_pick(m); }   // a mod plugin from another folder has no code mod copies
         read_layout(m, m->dir);
     }
     create_keys();

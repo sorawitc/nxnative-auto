@@ -24,6 +24,9 @@ With `--romfs separate`, transfer the original `RomFS.img` the build names. The 
 
 The unsigned 3.0.3 IPA built with Xcode 27.2 passed its archive integrity check. Its embedded `main` matches the Mac 60 fps variant byte for byte. The four timing files, pacing settings and original RomFS identity were checked in the archive. On-device frame rate and gameplay remain open.
 
+## Ultrawide (switchable code mod, unverified on this tree)
+[`mods/`](mods/README.md) holds the ACNH 3.0.3 21:9 Ultrawide v2 patch, retargeted to 19.5:9, as a switchable ExeFS code mod (`dm/tools/exefs_mods.py`, ported from raccoon-mortgage-simulator). `--exefs-mods dm/games/01006F8002326000/mods` rewrites a second copy of `main` with it (`maina`, 33 patches, its text extended over the padding after it). Both copies go into the app, and the launcher offers **Ultrawide** (`DM_ULTRAWIDE`). With it on, the host maps `maina` at Play (`loader.c` `code_mods`, so `main.m` skips the early module preload), and the iOS front end stretches the picture over the landscape screen (`front_ios.m`, `nvn_mtl.m` `mtl_present_stretch`). It cannot be combined with `--acnh-speedfix`. On-device gameplay on this tree is open.
+
 ## What it needs
 
 | Setting | Where | Why |

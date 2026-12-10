@@ -16,6 +16,11 @@ on:
         required: false
         type: string
         default: ""
+      acnh_60fps:
+        description: "Animal Crossing only: build the 60 fps IPA with tmouh/acnh-60fps v1.4.6 (--acnh-speedfix). Off: 30 fps with the switchable Ultrawide code mod"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -762,6 +767,16 @@ jobs:
             echo "Using: DM_COPY_ROMFS=NO"
           else
             echo "::warning::This nxnative version has no option to keep the RomFS out of the IPA; the IPA will contain the game files."
+          fi
+          # Animal Crossing: 60 fps is a separate IPA (--acnh-speedfix, tmouh/acnh-60fps v1.4.6, CC BY-NC 4.0, fetched here, not stored in the repository);
+          # otherwise the profile's switchable ExeFS code mods (dm/games/<id>/mods, --exefs-mods: Ultrawide for ACNH). The two cannot be combined
+          if [[ "$DM_GAME" == "01006F8002326000" && "${{ inputs.acnh_60fps }}" == "true" ]]; then
+            git clone --quiet --depth 1 --branch v1.4.6 https://github.com/tmouh/acnh-60fps "$RUNNER_TEMP/acnh-60fps"
+            EXTRA_ARGS+=(--acnh-speedfix "$RUNNER_TEMP/acnh-60fps")
+            echo "Using: --acnh-speedfix (60 fps)"
+          elif [[ -n "$DM_GAME" && -d "$GITHUB_WORKSPACE/dm/games/$DM_GAME/mods" ]]; then
+            EXTRA_ARGS+=(--exefs-mods "$GITHUB_WORKSPACE/dm/games/$DM_GAME/mods")
+            echo "Using: --exefs-mods dm/games/$DM_GAME/mods"
           fi
 
           BUILD_BUDGET="${BUILD_BUDGET_SECONDS:-16200}"

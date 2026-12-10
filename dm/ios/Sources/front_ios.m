@@ -102,6 +102,7 @@ static void tv_attach(void);
 @property (nonatomic, strong) UILabel *fps;
 @property (nonatomic) BOOL launched;
 @property (nonatomic, strong) id tv;   // the TV scene accessory's registration (iOS 27)
+@property (nonatomic) BOOL stretch;   // DM_ULTRAWIDE=1: in landscape the picture covers the screen, its shape stretched (DmLayout.h dm_layout_stretch)
 @property (nonatomic) BOOL customPicture;   // DM_VIEWPORT_CUSTOM: custom landscape viewport (DmLayout.h dm_layout_custom_picture)
 @property (nonatomic) CGFloat pictureScale, pictureX, pictureY;
 @property (nonatomic) BOOL partiallyOpen;   // an iPhone Duo's hinge half open (UIHingeInteraction, iOS 27.1)
@@ -202,6 +203,8 @@ static void launcher_done(void) { [g_root startGame]; }
     dm_rotation_set(NULL);   // the launcher's pick (Play put it in the environment), a saved one with DM_LAUNCHER=0, or an env file's
     const char *custom = getenv("DM_VIEWPORT_CUSTOM");
     self.customPicture = custom && atoi(custom) != 0;
+    { const char *uw = getenv("DM_ULTRAWIDE"); self.stretch = uw && atoi(uw) != 0; }   // Ultrawide: a code mod widened the 3D view to the screen; the picture is stretched to it
+    if (self.stretch) LOG("front end: picture Stretch (DM_ULTRAWIDE=1): the 16:9 picture, its 3D view widened by the code mod, covers the screen in landscape");
     self.pictureScale = picture_number(getenv("DM_VIEWPORT_SCALE"), 1);
     self.pictureX = picture_number(getenv("DM_VIEWPORT_X"), 0);
     self.pictureY = picture_number(getenv("DM_VIEWPORT_Y"), 0);
@@ -243,6 +246,8 @@ static void launcher_done(void) { [g_root startGame]; }
     DmLayout layout = onTV ? dm_layout_pad_only(b) : dm_layout(b, gameInsets, self.partiallyOpen, division, g_picture_aspect);
     if (!onTV && self.customPicture)
         layout = dm_layout_custom_picture(layout, b, self.pictureScale, self.pictureX, self.pictureY);
+    else if (!onTV && self.stretch) layout = dm_layout_stretch(layout, b, YES);
+    { void mtl_present_stretch(int); mtl_present_stretch(!onTV && self.stretch && !self.customPicture && !layout.separated && b.size.width > b.size.height); }   // the picture's shape follows the view only where it covers it
     if (!onTV) self.game.frame = layout.game;
     layout.topSafeOnly = duoPortrait;
     NSString *line = [NSString stringWithFormat:@"%@, hinge %ld%s, divisions %@, picture %@, controls %@", onTV ? @"pad only (picture on the TV)" : layout.separated ? @"split" : layout.customPicture ? @"overlay, Custom" : @"overlay",

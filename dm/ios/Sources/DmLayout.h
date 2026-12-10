@@ -79,6 +79,12 @@ static inline DmLayout dm_layout_custom_picture(DmLayout l, CGRect b, CGFloat sc
     return l;
 }
 
+// Stretch (Ultrawide: DM_ULTRAWIDE=1, a code mod that widens the game's 3D view to the screen): in landscape the picture covers the view, its shape changed to the view's (nvn_mtl.m
+// mtl_present_stretch); split layouts and portrait keep it fitted
+static inline DmLayout dm_layout_stretch(DmLayout l, CGRect b, BOOL stretch) {
+    if (stretch && !l.separated && b.size.width > b.size.height && !CGRectIsEmpty(b)) l.game = b;
+    return l;
+}
 // Whether a touch at p can begin a game touch-screen contact: separated and custom-viewport layouts restrict starts to the picture rectangle
 // so touches in the surrounding control margin do not send clamped edge touches to the game.
 static inline BOOL dm_game_touch_begins(DmLayout l, CGPoint p) {
