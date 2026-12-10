@@ -1,0 +1,896 @@
+name: NxNative - Generic IPA Builder
+
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: "Choose the target device and texture support path"
+        required: true
+        type: choice
+        default: "iPhone 15 or older (BC fallback)"
+        options:
+          - "iPhone 15 or older (BC fallback)"
+          - "iPhone 15 Pro/Pro Max or newer (standard)"
+      profile_id:
+        description: "Optional nxnative profile ID override (leave blank for automatic detection)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout BC fallback version
+        if: inputs.device == 'iPhone 15 or older (BC fallback)'
+        uses: actions/checkout@v4
+        with:
+          repository: mianmuhammadse/nxnative
+          ref: d158df611bf2f3fa315c4f16585575cdfdb2a1d3
+
+      - name: Checkout standard nxnative version
+        if: inputs.device == 'iPhone 15 Pro/Pro Max or newer (standard)'
+        uses: actions/checkout@v4
+        with:
+          repository: seedds/nxnative
+          ref: main
+
+      - name: Select Xcode 27.2 and verify toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          XCODE_APP=""
+          for candidate in \
+            /Applications/Xcode_27.2.app \
+            /Applications/Xcode_27.2_Release_Candidate.app \
+            /Applications/Xcode-27.2.app; do
+            if [[ -d "$candidate" ]]; then
+              XCODE_APP="$candidate"
+              break
+            fi
+          done
+
+          if [[ -z "$XCODE_APP" ]]; then
+            echo "::error::Xcode 27.2 was not found on this runner. Installed Xcodes:"
+            ls -d /Applications/Xcode*.app 2>/dev/null || true
+            exit 1
+          fi
+
+          echo "Selecting $XCODE_APP"
+          sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+
+          echo "=== Downloading Metal toolchain ==="
+          xcodebuild -downloadComponent MetalToolchain
+
+          echo "=== Xcode ==="
+          xcodebuild -version
+          echo "=== iOS SDKs ==="
+          xcodebuild -showsdks | grep -i ios || true
+          echo "=== Metal compiler ==="
+          METAL_VERSION="$(xcrun metal --version 2>&1 || true)"
+          echo "$METAL_VERSION"
+          if ! grep -q '32023.922' <<< "$METAL_VERSION"; then
+            echo "::warning::Metal compiler is not 32023.922. nxnative may reject this toolchain."
+          fi
+
+      - name: Free up disk space
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "=== Disk space before cleanup ==="
+          df -h "$RUNNER_TEMP"
+
+          SELECTED="$(xcode-select -p | sed 's|/Contents/Developer$||')"
+          SELECTED_REAL="$(cd "$SELECTED" && pwd -P)"
+          echo "Keeping Xcode: $SELECTED_REAL"
+          for app in /Applications/Xcode*.app; do
+            [[ -e "$app" ]] || continue
+            real="$(cd "$app" && pwd -P)"
+            if [[ "$real" != "$SELECTED_REAL" ]]; then
+              echo "Removing $app"
+              sudo rm -rf "$app"
+            fi
+          done
+
+          for dir in \
+            "${ANDROID_HOME:-}" \
+            "${ANDROID_SDK_ROOT:-}" \
+            "$HOME/Library/Android"; do
+            if [[ -n "$dir" && -d "$dir" ]]; then
+              echo "Removing $dir"
+              sudo rm -rf "$dir"
+            fi
+          done
+
+          for tool in go node Ruby PyPy; do
+            dir="$HOME/hostedtoolcache/$tool"
+            if [[ -d "$dir" ]]; then
+              echo "Removing $dir"
+              sudo rm -rf "$dir"
+            fi
+          done
+
+          rm -rf "$HOME/Library/Caches"/* 2>/dev/null || true
+
+          echo "=== Disk space after cleanup ==="
+          df -h "$RUNNER_TEMP"
+
+          AVAIL_GB="$(df -k "$RUNNER_TEMP" | awk 'NR==2 {print int($4/1024/1024)}')"
+          echo "Available: ${AVAIL_GB} GB"
+          if (( AVAIL_GB < 45 )); then
+            echo "::warning::Only ${AVAIL_GB} GB free. A ~20 GB game plus the 21 GB build headroom needs roughly 45 GB."
+          fi
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Set up .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install glslang xcodegen zstd spirv-cross unar
+          python -m pip install --upgrade pip
+          python -m pip install \
+            lz4 "capstone>=5,<6" fonttools zbic backports.zstd gdown
+
+      - name: Verify Python modules
+        shell: bash
+        run: |
+          set -euo pipefail
+          which python
+          python --version
+          python -c "import lz4, capstone, fontTools, zbic; print('capstone', capstone.__version__)"
+
+      - name: Download game files and keys
+        env:
+          GAME_URL: ${{ secrets.Game_URL }}
+          UPDATE_URL: ${{ secrets.Update_URL }}
+          DLC_URL: ${{ secrets.DLC_URL }}
+          KEYS_URL: ${{ secrets.Keys_URL }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/nxnative"
+          mkdir -p "$WORK"
+
+          echo "Disk space before download:"
+          df -h "$RUNNER_TEMP"
+
+          download_candidate() {
+            local url="$1"
+            local output="$2"
+            local response
+            local content_type
+            local cookie_jar
+            local curl_status
+
+            cookie_jar="$(mktemp)"
+
+            EFFECTIVE_URL=""
+            response="$(
+              curl --silent --show-error --fail --location \
+                --retry 3 --connect-timeout 30 \
+                --cookie-jar "$cookie_jar" --cookie "$cookie_jar" \
+                --user-agent 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36 Edg/129.0.0.0' \
+                --header 'Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' \
+                --header 'Accept-Language: en-US,en;q=0.9' \
+                --output "$output" \
+                --write-out '%{content_type}\n%{url_effective}' \
+                "$url"
+            )"
+            curl_status=$?
+            rm -f "$cookie_jar"
+
+            if [[ "$curl_status" -ne 0 ]]; then
+              return 1
+            fi
+
+            content_type="${response%%$'\n'*}"
+            EFFECTIVE_URL="${response#*$'\n'}"
+            [[ "$content_type" != text/html* ]] \
+              && ! python - "$output" <<'PY'
+          import sys
+          from pathlib import Path
+
+          prefix = Path(sys.argv[1]).read_bytes()[:2048].lstrip().lower()
+          raise SystemExit(
+              0 if prefix.startswith((b"<!doctype html", b"<html", b"<head"))
+              else 1
+          )
+          PY
+          }
+
+          download_file() {
+            local url="$1"
+            local output="$2"
+            local source_type
+            local file_id
+            local share_api_url
+            local resolved_share_api_url
+            local api_candidate
+            local last_api_candidate
+            local downloaded
+            local download_url
+            local result
+            local temporary_output="${output}.part"
+
+            if [[ -z "${url:-}" ]]; then
+              echo "::error::A required download URL is empty."
+              exit 1
+            fi
+
+            result="$(python - "$url" <<'PY'
+          import base64
+          import re
+          import sys
+          from urllib.parse import (
+              parse_qsl,
+              parse_qs,
+              urlencode,
+              urlparse,
+              urlunparse,
+          )
+
+          url = sys.argv[1].strip()
+          parsed = urlparse(url)
+          query = parse_qs(parsed.query)
+          file_id = None
+
+          if parsed.netloc.lower() in (
+              "drive.google.com",
+              "www.drive.google.com",
+          ):
+              match = re.search(r"/file/d/([^/]+)", parsed.path)
+              if match:
+                  file_id = match.group(1)
+              elif query.get("id"):
+                  file_id = query["id"][0]
+
+          if not file_id and re.fullmatch(
+              r"[-A-Za-z0-9_]{20,}", url
+          ):
+              file_id = url
+
+          if file_id:
+              print(f"google|{file_id}||")
+              raise SystemExit(0)
+
+          host = (parsed.hostname or "").lower()
+          is_onedrive = (
+              host in ("1drv.ms", "onedrive.live.com")
+              or host.endswith(".sharepoint.com")
+              or host.endswith(".onedrive.com")
+          )
+
+          if parsed.scheme != "https" or not is_onedrive:
+              raise SystemExit(
+                  "Unsupported download link. Use a Google Drive file ID "
+                  "or an HTTPS OneDrive sharing link."
+              )
+
+          share_id = "u!" + base64.urlsafe_b64encode(
+              url.encode()
+          ).decode().rstrip("=")
+          api_url = (
+              "https://api.onedrive.com/v1.0/shares/"
+              + share_id
+              + "/root/content"
+          )
+          download_query = [
+              (key, value)
+              for key, value in parse_qsl(
+                  parsed.query, keep_blank_values=True
+              )
+              if key.lower() != "download"
+          ]
+          download_query.append(("download", "1"))
+          download_url = urlunparse(
+              parsed._replace(query=urlencode(download_query))
+          )
+          print(f"onedrive||{api_url}|{download_url}")
+          PY
+          )"
+
+            echo "Downloading $(basename "$output")..."
+            IFS='|' read -r \
+              source_type file_id share_api_url download_url <<< "$result"
+
+            if [[ "$source_type" == "google" ]]; then
+              gdown "$file_id" -O "$output"
+            else
+              if download_candidate "$download_url" "$temporary_output"; then
+                mv "$temporary_output" "$output"
+              elif [[ "$source_type" == "onedrive" ]]; then
+                rm -f "$temporary_output"
+                resolved_share_api_url="$(
+                  python - "$EFFECTIVE_URL" "$share_api_url" <<'PY'
+          import base64
+          import sys
+          from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+
+          url, fallback = sys.argv[1:]
+          parsed = urlparse(url)
+          host = (parsed.hostname or "").lower()
+          is_onedrive = (
+              host in ("1drv.ms", "onedrive.live.com")
+              or host.endswith(".sharepoint.com")
+              or host.endswith(".onedrive.com")
+          )
+
+          if parsed.scheme != "https" or not is_onedrive:
+              print(fallback)
+              raise SystemExit(0)
+
+          query = [
+              (key, value)
+              for key, value in parse_qsl(
+                  parsed.query, keep_blank_values=True
+              )
+              if key.lower() != "download"
+          ]
+          canonical_url = urlunparse(
+              parsed._replace(query=urlencode(query))
+          )
+          share_id = "u!" + base64.urlsafe_b64encode(
+              canonical_url.encode()
+          ).decode().rstrip("=")
+          print(
+              "https://api.onedrive.com/v1.0/shares/"
+              + share_id
+              + "/root/content"
+          )
+          PY
+                )"
+                downloaded="false"
+                last_api_candidate=""
+                for api_candidate in \
+                  "$resolved_share_api_url" "$share_api_url"; do
+                  if [[ "$downloaded" == "true" ]] \
+                    || [[ "$api_candidate" == "$last_api_candidate" ]]; then
+                    continue
+                  fi
+                  last_api_candidate="$api_candidate"
+
+                  if [[ -s "$temporary_output" ]]; then
+                    rm -f "$temporary_output"
+                  fi
+
+                  if download_candidate \
+                    "$api_candidate" "$temporary_output"; then
+                    mv "$temporary_output" "$output"
+                    downloaded="true"
+                    break
+                  fi
+                done
+
+                if [[ "$downloaded" != "true" ]]; then
+                  rm -f "$temporary_output"
+                  echo "::error::OneDrive did not return a file. Set sharing to 'Anyone with the link' and use a direct file sharing link."
+                  exit 1
+                fi
+              else
+                rm -f "$temporary_output"
+                echo "::error::The URL did not return a downloadable file."
+                exit 1
+              fi
+            fi
+
+            if [[ ! -s "$output" ]]; then
+              echo "::error::Downloaded file is empty."
+              exit 1
+            fi
+
+            file "$output"
+          }
+
+          download_file "$GAME_URL" "$WORK/game.download"
+          download_file "$KEYS_URL" "$WORK/prod.keys"
+
+          if [[ -n "${UPDATE_URL:-}" ]]; then
+            download_file "$UPDATE_URL" "$WORK/update.download"
+          else
+            echo "No UPDATE_URL configured; continuing without an update."
+          fi
+
+          if [[ -n "${DLC_URL:-}" ]]; then
+            download_file "$DLC_URL" "$WORK/dlc.download"
+          else
+            echo "No DLC_URL configured; continuing without DLC."
+          fi
+
+          chmod 600 "$WORK/prod.keys"
+
+          echo "Disk space after download:"
+          df -h "$RUNNER_TEMP"
+
+      - name: Extract archives or accept direct game packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/nxnative"
+          GAME_DIR="$RUNNER_TEMP/GameFiles"
+          mkdir -p "$GAME_DIR"
+
+          python - "$WORK" "$GAME_DIR" <<'PY'
+          import shutil
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          work = Path(sys.argv[1])
+          game_dir = Path(sys.argv[2])
+          package_extensions = {
+              ".nsp", ".xci", ".nsz", ".xcz"
+          }
+          archive_signatures = (
+              b"Rar!\x1a\x07\x00",
+              b"Rar!\x1a\x07\x01\x00",
+              b"PK\x03\x04",
+              b"7z\xbc\xaf\x27\x1c",
+          )
+
+          def validate_package(path):
+              with path.open("rb") as f:
+                  magic = f.read(4)
+
+              suffix = path.suffix.lower()
+
+              if suffix in (".nsp", ".nsz") and magic != b"PFS0":
+                  raise SystemExit(
+                      f"Invalid {suffix} package signature: {path.name}"
+                  )
+
+              if suffix in (".xci", ".xcz") and magic != b"HEAD":
+                  raise SystemExit(
+                      f"Invalid {suffix} package signature: {path.name}"
+                  )
+
+          def add_package(source, label):
+              target = game_dir / source.name
+
+              if target.exists():
+                  raise SystemExit(
+                      "Duplicate package filename: " + source.name
+                  )
+
+              validate_package(source)
+              shutil.move(str(source), str(target))
+
+              print(
+                  f"Added {label}: {target.name} "
+                  f"({target.stat().st_size:,} bytes)"
+              )
+
+          def process_download(label):
+              source = work / f"{label}.download"
+
+              if not source.exists():
+                  print(f"No {label} download; skipping.")
+                  return
+
+              with source.open("rb") as f:
+                  signature = f.read(8)
+
+              is_archive = any(
+                  signature.startswith(magic)
+                  for magic in archive_signatures
+              )
+
+              if is_archive:
+                  extract_dir = work / f"extracted-{label}"
+                  extract_dir.mkdir(parents=True, exist_ok=True)
+
+                  print(f"{label}: Archive detected; extracting.")
+
+                  subprocess.run(
+                      [
+                          "unar",
+                          "-o",
+                          str(extract_dir),
+                          str(source),
+                      ],
+                      check=True,
+                  )
+
+                  packages = sorted(
+                      p for p in extract_dir.rglob("*")
+                      if p.is_file()
+                      and p.suffix.lower() in package_extensions
+                  )
+
+                  if not packages:
+                      raise SystemExit(
+                          f"No NSP/XCI/NSZ/XCZ packages found "
+                          f"in the {label} archive."
+                      )
+
+                  for package in packages:
+                      add_package(package, label)
+
+                  source.unlink()
+
+              else:
+                  print(
+                      f"{label}: not an archive; "
+                      "checking as a direct package."
+                  )
+
+                  if signature[:4] == b"PFS0":
+                      extension = ".nsp"
+                  elif signature[:4] == b"HEAD":
+                      extension = ".xci"
+                  else:
+                      raise SystemExit(
+                          f"{label} is not a recognized archive "
+                          "(RAR/ZIP/7z) or direct NSP/XCI package. "
+                          "Direct downloads must be NSP or XCI files."
+                      )
+
+                  target = game_dir / f"{label}{extension}"
+
+                  if target.exists():
+                      raise SystemExit(
+                          f"Output package already exists: {target.name}"
+                      )
+
+                  shutil.move(str(source), str(target))
+                  validate_package(target)
+
+                  print(
+                      f"Added direct package: {target.name} "
+                      f"({target.stat().st_size:,} bytes)"
+                  )
+
+          process_download("game")
+          process_download("update")
+          process_download("dlc")
+
+          packages = sorted(
+              p for p in game_dir.iterdir()
+              if p.is_file()
+              and p.suffix.lower() in package_extensions
+          )
+
+          if not packages:
+              raise SystemExit("No game packages were prepared.")
+
+          print("\n=== Prepared game packages ===")
+          for package in packages:
+              print(f"{package.name}: {package.stat().st_size:,} bytes")
+          PY
+
+          test -s "$WORK/prod.keys"
+
+          echo "Disk space after preparing packages:"
+          df -h "$RUNNER_TEMP"
+
+      - name: Detect game title ID and select shader profile
+        env:
+          PROFILE_OVERRIDE: ${{ inputs.profile_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          GAME_DIR="$RUNNER_TEMP/GameFiles"
+
+          DETECTED_ID="$(python - "$GAME_DIR" <<'PY'
+          import re
+          import struct
+          import sys
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          extensions = {".nsp", ".xci", ".nsz", ".xcz"}
+
+          def pfs0_names(path):
+              try:
+                  with path.open("rb") as f:
+                      header = f.read(16)
+
+                      if len(header) != 16 or header[:4] != b"PFS0":
+                          return []
+
+                      count, string_size = struct.unpack_from(
+                          "<II", header, 4
+                      )
+
+                      if count > 100000 or string_size > 100000000:
+                          return []
+
+                      entries = f.read(count * 0x18)
+                      strings = f.read(string_size)
+
+                      if len(entries) != count * 0x18:
+                          return []
+
+                      names = []
+
+                      for i in range(count):
+                          offset = struct.unpack_from(
+                              "<I", entries, i * 0x18 + 0x10
+                          )[0]
+
+                          if offset >= len(strings):
+                              continue
+
+                          end = strings.find(b"\0", offset)
+
+                          if end < 0:
+                              continue
+
+                          names.append(
+                              strings[offset:end].decode(
+                                  errors="replace"
+                              )
+                          )
+
+                      return names
+
+              except (OSError, struct.error):
+                  return []
+
+          candidates = set()
+
+          for path in root.iterdir():
+              if not path.is_file() or path.suffix.lower() not in extensions:
+                  continue
+
+              for name in pfs0_names(path):
+                  match = re.fullmatch(
+                      r"([0-9A-Fa-f]{16})[0-9A-Fa-f]{16}\.tik",
+                      name,
+                  )
+
+                  if match:
+                      title_id = int(match.group(1), 16)
+
+                      if (title_id & 0xFFF) == 0:
+                          candidates.add(f"{title_id:016X}")
+
+              match = re.search(
+                  r"\[([0-9A-Fa-f]{16})\]",
+                  path.name,
+              )
+
+              if match:
+                  title_id = int(match.group(1), 16)
+
+                  if (title_id & 0xFFF) == 0:
+                      candidates.add(f"{title_id:016X}")
+
+          if len(candidates) != 1:
+              raise SystemExit(
+                  "Could not uniquely identify the base game's title ID. "
+                  f"Candidates found: {sorted(candidates)}. "
+                  "Check the base NSP and its ticket/filename."
+              )
+
+          print(next(iter(candidates)))
+          PY
+          )"
+
+          PROFILE_ID="${PROFILE_OVERRIDE:-$DETECTED_ID}"
+          PROFILE_ID="$(echo "$PROFILE_ID" | tr '[:lower:]' '[:upper:]')"
+
+          if [[ ! "$PROFILE_ID" =~ ^[0-9A-F]{16}$ ]]; then
+            echo "::error::Profile ID must be exactly 16 hexadecimal characters."
+            exit 1
+          fi
+
+          echo "Detected base title ID: $DETECTED_ID"
+          echo "Shader profile ID: $PROFILE_ID"
+          echo "DM_GAME=$PROFILE_ID" >> "$GITHUB_ENV"
+          echo "DETECTED_TITLE_ID=$DETECTED_ID" >> "$GITHUB_ENV"
+
+      - name: Generate shader toolchain header
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Preparing shader toolchain for profile $DM_GAME"
+
+          CHAIN_SCRIPT="$(
+            find . -name dmsh_chain.py -type f -print -quit
+          )"
+
+          if [[ -z "$CHAIN_SCRIPT" ]]; then
+            echo "::error::Could not find dmsh_chain.py"
+            exit 1
+          fi
+
+          python "$CHAIN_SCRIPT" --header
+
+      - name: Restore shader cache
+        id: shader_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: shader-cache
+          key: shader-cache-metal922-${{ env.DM_GAME }}-${{ inputs.device }}-${{ github.run_id }}
+          restore-keys: |
+            shader-cache-metal922-${{ env.DM_GAME }}-${{ inputs.device }}-
+
+      - name: Build unsigned IPA (game files kept separate)
+        id: build
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/nxnative"
+          GAME_DIR="$RUNNER_TEMP/GameFiles"
+          OUTPUT="$RUNNER_TEMP/NxNative.ipa"
+          ROMFS_OUT="$RUNNER_TEMP/romfs-out"
+          CACHE_DIR="$GITHUB_WORKSPACE/shader-cache"
+
+          echo "Disk space before build:"
+          df -h "$RUNNER_TEMP"
+
+          CORES="$(sysctl -n hw.logicalcpu 2>/dev/null || echo 3)"
+          export J="${DMSH_JOBS:-$((CORES * 2))}"
+          echo "Shader build concurrency J=$J (runner has $CORES logical cores)"
+
+          BUILD_CACHE="$GAME_DIR/${DM_GAME}_build/shader/cache"
+          if [[ -d "$CACHE_DIR" ]]; then
+            echo "Restoring shader cache ($(du -sh "$CACHE_DIR" | cut -f1)) into the build folder"
+            mkdir -p "$BUILD_CACHE"
+            cp -a "$CACHE_DIR/." "$BUILD_CACHE/"
+          else
+            echo "No shader cache to restore (first run or cache miss)."
+          fi
+
+          SYNCED=0
+          sync_cache() {
+            [[ "$SYNCED" -eq 1 ]] && return 0
+            SYNCED=1
+            if [[ -d "$BUILD_CACHE" ]]; then
+              echo "Syncing shader cache back to $CACHE_DIR"
+              mkdir -p "$CACHE_DIR"
+              cp -al "$BUILD_CACHE/." "$CACHE_DIR/" 2>/dev/null \
+                || cp -a "$BUILD_CACHE/." "$CACHE_DIR/" 2>/dev/null \
+                || true
+              du -sh "$CACHE_DIR" 2>/dev/null || true
+            fi
+          }
+          trap 'sync_cache' EXIT TERM
+
+          EXTRA_ARGS=()
+          HELP="$(python scripts/build_ipa_from_nsp.py --help 2>&1 || true)"
+          if grep -q -- '--romfs' <<< "$HELP" && grep -q 'separate' <<< "$HELP"; then
+            EXTRA_ARGS+=(--romfs separate)
+            echo "Using: --romfs separate"
+          elif grep -rqs 'DM_COPY_ROMFS' scripts dm/ios 2>/dev/null; then
+            export DM_COPY_ROMFS=NO
+            echo "Using: DM_COPY_ROMFS=NO"
+          else
+            echo "::warning::This nxnative version has no option to keep the RomFS out of the IPA; the IPA will contain the game files."
+          fi
+
+          BUILD_BUDGET="${BUILD_BUDGET_SECONDS:-16200}"
+          set +e
+          python scripts/build_ipa_from_nsp.py \
+            "$GAME_DIR" \
+            -k "$WORK/prod.keys" \
+            -o "$OUTPUT" \
+            ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} &
+          BUILD_PID=$!
+
+          TIMED_OUT=0
+          ELAPSED=0
+          while kill -0 "$BUILD_PID" 2>/dev/null; do
+            if [[ "$ELAPSED" -ge "$BUILD_BUDGET" ]]; then
+              echo "Build budget of ${BUILD_BUDGET}s reached; stopping the build to save the shader cache."
+              TIMED_OUT=1
+              kill -TERM "$BUILD_PID" 2>/dev/null
+              for _ in $(seq 1 30); do kill -0 "$BUILD_PID" 2>/dev/null || break; sleep 1; done
+              kill -KILL "$BUILD_PID" 2>/dev/null
+              break
+            fi
+            sleep 10
+            ELAPSED=$((ELAPSED + 10))
+          done
+          wait "$BUILD_PID"
+          BUILD_RC=$?
+          set -e
+
+          if [[ "$TIMED_OUT" -eq 1 ]]; then
+            sync_cache
+            echo "::error::The build hit the ${BUILD_BUDGET}s budget before finishing (likely still compiling shaders). The shader cache was saved; re-run this workflow to resume from it."
+            exit 1
+          elif [[ "$BUILD_RC" -ne 0 ]]; then
+            echo "::error::build_ipa_from_nsp.py exited with code $BUILD_RC."
+            exit "$BUILD_RC"
+          fi
+
+          if [[ ! -s "$OUTPUT" ]]; then
+            echo "::error::IPA build did not produce an output file."
+            exit 1
+          fi
+
+          echo "IPA successfully created: $OUTPUT"
+          ls -lh "$OUTPUT"
+
+          if [[ -f scripts/push_romfs.sh ]]; then
+            echo "=== scripts/push_romfs.sh (first 80 lines) ==="
+            sed -n '1,80p' scripts/push_romfs.sh
+          fi
+
+          IMG=""
+          for root in "$GAME_DIR"/*_build/extract "$GAME_DIR"; do
+            if [[ -d "$root" ]]; then
+              IMG="$(find "$root" -type f -iname 'romfs.img' -size +100M -print -quit 2>/dev/null || true)"
+              if [[ -n "$IMG" ]]; then
+                break
+              fi
+            fi
+          done
+
+          if [[ -n "$IMG" ]]; then
+            mkdir -p "$ROMFS_OUT"
+            ln -f "$IMG" "$ROMFS_OUT/romfs.img"
+            echo "RomFS image: $IMG"
+            ls -lh "$ROMFS_OUT/romfs.img"
+            echo "romfs_found=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Could not find romfs.img. Large files under the game folder:"
+            find "$GAME_DIR" -type f -size +500M -exec ls -lh {} \; 2>/dev/null || true
+            echo "romfs_found=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          echo "Disk space after build:"
+          df -h "$RUNNER_TEMP"
+
+      - name: Save shader cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: shader-cache
+          key: shader-cache-metal922-${{ env.DM_GAME }}-${{ inputs.device }}-${{ github.run_id }}
+
+      - name: Upload IPA
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: NxNative-IPA-${{ inputs.device == 'iPhone 15 or older (BC fallback)' && 'BC-Fallback' || 'Standard' }}
+          path: ${{ runner.temp }}/NxNative.ipa
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload RomFS image (copy to the phone as Documents/romfs.img)
+        if: success() && steps.build.outputs.romfs_found == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: NxNative-RomFS-img
+          path: ${{ runner.temp }}/romfs-out/romfs.img
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Upload build logs if available
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: NxNative-Build-Logs
+          path: |
+            ${{ runner.temp }}/GameFiles/*_build/logs/
+            ${{ runner.temp }}/GameFiles/*_survey/logs/
+            ${{ runner.temp }}/GameFiles/*_survey/survey.md
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Clean up downloaded files and keys
+        if: always()
+        shell: bash
+        run: |
+          rm -rf \
+            "$RUNNER_TEMP/nxnative" \
+            "$RUNNER_TEMP/GameFiles"
