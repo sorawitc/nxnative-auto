@@ -1,0 +1,52 @@
+# CRISIS CORE –FINAL FANTASY VII– REUNION: Square Enix, Unreal Engine 4.27 (mobile renderer, SF_GLSL_SWITCH shaders), SDK 13.3.0, NVN, NintendoSDK_movie (subsdk0) for its FMVs; update 1.0.4.
+# Started from the NSP script's provisional profile (dm/games/profile_guess.py) and brought up on an iPad (no Mac bring-up); see README.md for the sessions.
+
+# ---- Identity ----
+title_id	01004BC0166CC000
+program_id	01004BC0166CC000
+
+# ---- App ----
+name	CRISIS CORE –FINAL FANTASY VII– REUNION
+ipa	CrisisCoreFinalFantasyViiReunion.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v262144	1.0.4	main=44d207ea6428e3f1e5e54dc8320b98da	subsdk0=7e9f31f59e001cf5d9b546ffb233f480	sdk=2bf3519216f5b9d3e8ce26863c2e98b6
+package	v262144
+shader_versions	v262144
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie (main imports from it); every module main imports from
+modules	main subsdk0 sdk
+romfs_marker	CCFF7R/Content/Paks/pakchunk8-Switch.ucas
+zip_store	.pak:.png:.ucas:.metallib
+
+# ---- Graphics ----
+# 60 fps (30 on the Switch): the game's config caps Unreal at 30 (t.MaxFPS 30 and rhi.SyncInterval 2, the present interval 2 it asks for); the host writes t.MaxFPS 60 and
+# rhi.SyncInterval 1 into its console variables (hle_fpslock.c, the rewriter's UE_CVAR fixups: t.MaxFPS main+0x96fdcc0, rhi.SyncInterval main+0x95a80e8), so the game asks for
+# present interval 1 itself. Unreal steps the game by the time that really passed. The launcher's Frame rate takes it back to 30 (DM_FPS_TARGET=30) to save power
+fps_target	60
+
+# ---- Memory ----
+# Unreal Engine: nninitStartup (main+0xdb5be4) needs virtual address memory (the NPDM declares 80 MB of system resource) and reserves one address region for the engine, 62 GB by
+# default; the rewriter's engine-wide gate on the store of its size (dm/tools/ue_region.py; hle_svc.c) gives it what the alias region has room for — on the iPad's 5 GB block, 4.06 GB
+# (the log's "[mem] Unreal's engine region: 62.00 GB asked, 4.06 GB of address space"). Its allocator, an FMallocBinned3 (37 GB of address space), is replaced by a host malloc zone
+# (the rewriter's engine-wide cut, dm/tools/ue_malloc.py; hle_uemalloc.c; the log names its object, FMallocBinned3 at 0x701000a000). 5 GB block: a 4.375 GB alias region,
+# 256 MB stacks, a heap region the heap check sizes; app_pool 2 GB measured on Windows. DM_GUEST_FILE=1 on iOS keeps the guest block out of the footprint (docs/reference/memory.md)
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+# the NPDM declares 80 MB of system resource
+sys_resource	0x5000000
+app_pool	0x80000000
+
+# ---- NVN ----
+# the NVN depth mode the game sets (nvnDeviceSetDepthMode near = 0, as D3D / Metal): the pipeline archive made offline holds the main0_z vertex entries (dm/gfx/tools/pso_offline.py)
+depth_mode	zero
+
+# ---- Shader split ----
+# The decoded shader code archives: the engine's global shaders and the game's material shaders
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	CRISIS CORE –FINAL FANTASY VII– REUNION shaders
+# The shaders are in the shader code archives of the paks (ShaderArchive-*-SF_GLSL_SWITCH.ushaderbytecode, 22,669 in 1.0.4), LZ4-compressed since Unreal 4.26: uepak.py decodes them
+# itself (lz4_shaders), with no host run. Unreal combines vertex and pixel shaders per draw from its pipeline state, so every vertex shader is made to link with any pixel shader (shader_split.py separable_pairs)
