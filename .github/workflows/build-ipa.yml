@@ -139,7 +139,8 @@ jobs:
           brew install glslang xcodegen zstd spirv-cross unar
           python -m pip install --upgrade pip
           python -m pip install \
-            lz4 "capstone>=5,<6" fonttools zbic backports.zstd gdown
+            lz4 "capstone>=5,<6" fonttools zbic backports.zstd gdown \
+            cryptography
 
       - name: Verify Python modules
         shell: bash
@@ -147,7 +148,7 @@ jobs:
           set -euo pipefail
           which python
           python --version
-          python -c "import lz4, capstone, fontTools, zbic; print('capstone', capstone.__version__)"
+          python -c "import lz4, capstone, fontTools, zbic, cryptography; print('capstone', capstone.__version__)"
 
       - name: Download game files and keys
         env:
@@ -437,18 +438,34 @@ jobs:
               b"7z\xbc\xaf\x27\x1c",
           )
 
-          def validate_package(path):
+          def detect_kind(path):
+              # NSP/NSZ: PFS0 at offset 0.
+              # XCI/XCZ: 0x100-byte signature, then "HEAD" at offset 0x100.
               with path.open("rb") as f:
-                  magic = f.read(4)
+                  head = f.read(4)
+                  f.seek(0x100)
+                  xci_magic = f.read(4)
+              if head == b"PFS0":
+                  return "nsp"
+              if xci_magic == b"HEAD":
+                  return "xci"
+              return None
 
+          def validate_package(path):
               suffix = path.suffix.lower()
+              kind = detect_kind(path)
 
-              if suffix in (".nsp", ".nsz") and magic != b"PFS0":
+              if suffix in (".nsp", ".nsz") and kind != "nsp":
                   raise SystemExit(
                       f"Invalid {suffix} package signature: {path.name}"
                   )
 
-              if suffix in (".xci", ".xcz") and magic != b"HEAD":
+              if suffix == ".xci" and kind != "xci":
+                  raise SystemExit(
+                      f"Invalid {suffix} package signature: {path.name}"
+                  )
+
+              if suffix == ".xcz" and kind is None:
                   raise SystemExit(
                       f"Invalid {suffix} package signature: {path.name}"
                   )
@@ -523,15 +540,25 @@ jobs:
                       "checking as a direct package."
                   )
 
-                  if signature[:4] == b"PFS0":
+                  kind = detect_kind(source)
+                  if kind == "nsp":
                       extension = ".nsp"
-                  elif signature[:4] == b"HEAD":
+                  elif kind == "xci":
                       extension = ".xci"
                   else:
+                      with source.open("rb") as f:
+                          head = f.read(512)
+                      size = source.stat().st_size
+                      looks_html = head.lstrip().lower().startswith((b"<!doctype", b"<html", b"<head"))
                       raise SystemExit(
                           f"{label} is not a recognized archive "
-                          "(RAR/ZIP/7z) or direct NSP/XCI package. "
-                          "Direct downloads must be NSP or XCI files."
+                          "(RAR/ZIP/7z) or direct NSP/XCI package "
+                          f"({size:,} bytes, first bytes {head[:16].hex()}). "
+                          + ("It is an HTML page: the share link returned a web page, not the file "
+                             "(Google Drive: quota exceeded or not shared as 'Anyone with the link'; "
+                             "OneDrive: use a direct file sharing link). "
+                             if looks_html else "")
+                          + "Direct downloads must be NSP or XCI files."
                       )
 
                   target = game_dir / f"{label}{extension}"
@@ -578,103 +605,226 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          WORK="$RUNNER_TEMP/nxnative"
           GAME_DIR="$RUNNER_TEMP/GameFiles"
+          DETECT_PY="$RUNNER_TEMP/detect_title.py"
 
-          DETECTED_ID="$(python - "$GAME_DIR" <<'PY'
+          cat > "$DETECT_PY" <<'PY'
           import re
           import struct
           import sys
           from pathlib import Path
 
           root = Path(sys.argv[1])
+          keys_path = Path(sys.argv[2])
           extensions = {".nsp", ".xci", ".nsz", ".xcz"}
 
-          def pfs0_names(path):
-              try:
-                  with path.open("rb") as f:
-                      header = f.read(16)
 
-                      if len(header) != 16 or header[:4] != b"PFS0":
-                          return []
+          def log(message):
+              print(message, file=sys.stderr)
 
-                      count, string_size = struct.unpack_from(
-                          "<II", header, 4
-                      )
 
-                      if count > 100000 or string_size > 100000000:
-                          return []
+          def parse_fs(f, base, magic, entry_size):
+              """Parse a PFS0 (entry 0x18) or HFS0 (entry 0x40) table."""
+              f.seek(base)
+              header = f.read(16)
 
-                      entries = f.read(count * 0x18)
-                      strings = f.read(string_size)
-
-                      if len(entries) != count * 0x18:
-                          return []
-
-                      names = []
-
-                      for i in range(count):
-                          offset = struct.unpack_from(
-                              "<I", entries, i * 0x18 + 0x10
-                          )[0]
-
-                          if offset >= len(strings):
-                              continue
-
-                          end = strings.find(b"\0", offset)
-
-                          if end < 0:
-                              continue
-
-                          names.append(
-                              strings[offset:end].decode(
-                                  errors="replace"
-                              )
-                          )
-
-                      return names
-
-              except (OSError, struct.error):
+              if len(header) != 16 or header[:4] != magic:
                   return []
 
+              count, string_size = struct.unpack_from("<II", header, 4)
+
+              if count > 100000 or string_size > 100000000:
+                  return []
+
+              entries = f.read(count * entry_size)
+              strings = f.read(string_size)
+
+              if (
+                  len(entries) != count * entry_size
+                  or len(strings) != string_size
+              ):
+                  return []
+
+              data_start = base + 16 + count * entry_size + string_size
+              files = []
+
+              for i in range(count):
+                  offset, size, name_offset = struct.unpack_from(
+                      "<QQI", entries, i * entry_size
+                  )
+                  end = strings.find(b"\0", name_offset)
+
+                  if end < 0:
+                      continue
+
+                  name = strings[name_offset:end].decode(errors="replace")
+                  files.append((name, data_start + offset, size))
+
+              return files
+
+
+          def package_files(f):
+              f.seek(0)
+              if f.read(4) == b"PFS0":
+                  return parse_fs(f, 0, b"PFS0", 0x18)
+
+              f.seek(0x100)
+              if f.read(4) == b"HEAD":
+                  f.seek(0x138)
+                  root_offset = struct.unpack("<Q", f.read(8))[0]
+                  files = []
+
+                  for name, offset, _size in parse_fs(
+                      f, root_offset, b"HFS0", 0x40
+                  ):
+                      if name in ("normal", "secure"):
+                          files.extend(parse_fs(f, offset, b"HFS0", 0x40))
+
+                  return files
+
+              return []
+
+
+          def add_title(candidates, title_id):
+              low = title_id & 0xFFF
+
+              if low == 0:
+                  candidates.add(f"{title_id:016X}")
+              elif low == 0x800:
+                  # Update title ID -> base game title ID
+                  candidates.add(f"{title_id & ~0xFFF:016X}")
+
+
+          def load_header_key():
+              try:
+                  text = keys_path.read_text(errors="replace")
+              except OSError:
+                  return None
+
+              for line in text.splitlines():
+                  key, sep, value = line.partition("=")
+
+                  if sep and key.strip() == "header_key":
+                      try:
+                          return bytes.fromhex(value.strip())
+                      except ValueError:
+                          return None
+
+              return None
+
+
+          def nca_program_id(f, offset, header_key, cipher_cls):
+              algorithms, modes = cipher_cls
+              f.seek(offset)
+              data = f.read(0x400)
+
+              if len(data) < 0x400:
+                  return None
+
+              plain = b""
+
+              for sector in range(2):
+                  tweak = sector.to_bytes(16, "big")
+                  decryptor = cipher_cls_factory(
+                      algorithms, modes, header_key, tweak
+                  )
+                  plain += decryptor.update(
+                      data[sector * 0x200:(sector + 1) * 0x200]
+                  )
+
+              if plain[0x200:0x204] != b"NCA3":
+                  return None
+
+              content_type = plain[0x205]
+              program_id = struct.unpack_from("<Q", plain, 0x210)[0]
+              return content_type, program_id
+
+
+          def cipher_cls_factory(algorithms, modes, key, tweak):
+              from cryptography.hazmat.primitives.ciphers import Cipher
+
+              return Cipher(
+                  algorithms.AES(key), modes.XTS(tweak)
+              ).decryptor()
+
+
           candidates = set()
+          packages = [
+              p for p in sorted(root.iterdir())
+              if p.is_file() and p.suffix.lower() in extensions
+          ]
 
-          for path in root.iterdir():
-              if not path.is_file() or path.suffix.lower() not in extensions:
-                  continue
+          # Pass 1: ticket names and [TitleID] in file names
+          for path in packages:
+              try:
+                  with path.open("rb") as f:
+                      names = [n for n, _o, _s in package_files(f)]
+              except (OSError, struct.error):
+                  names = []
 
-              for name in pfs0_names(path):
+              for name in names:
                   match = re.fullmatch(
                       r"([0-9A-Fa-f]{16})[0-9A-Fa-f]{16}\.tik",
                       name,
                   )
 
                   if match:
-                      title_id = int(match.group(1), 16)
+                      add_title(candidates, int(match.group(1), 16))
 
-                      if (title_id & 0xFFF) == 0:
-                          candidates.add(f"{title_id:016X}")
-
-              match = re.search(
-                  r"\[([0-9A-Fa-f]{16})\]",
-                  path.name,
-              )
+              match = re.search(r"\[([0-9A-Fa-f]{16})\]", path.name)
 
               if match:
-                  title_id = int(match.group(1), 16)
+                  add_title(candidates, int(match.group(1), 16))
 
-                  if (title_id & 0xFFF) == 0:
-                      candidates.add(f"{title_id:016X}")
+          # Pass 2: decrypt NCA headers (needed for ticketless XCI dumps)
+          if not candidates:
+              header_key = load_header_key()
+
+              if header_key is None or len(header_key) != 32:
+                  log("header_key missing or invalid in prod.keys.")
+              else:
+                  from cryptography.hazmat.primitives.ciphers import (
+                      algorithms,
+                      modes,
+                  )
+
+                  for path in packages:
+                      try:
+                          with path.open("rb") as f:
+                              for name, offset, _size in package_files(f):
+                                  if not name.lower().endswith(".nca"):
+                                      continue
+
+                                  info = nca_program_id(
+                                      f,
+                                      offset,
+                                      header_key,
+                                      (algorithms, modes),
+                                  )
+
+                                  # content type 0 = Program NCA
+                                  if info and info[0] == 0:
+                                      add_title(candidates, info[1])
+                      except (OSError, struct.error, ValueError) as exc:
+                          log(f"Could not read {path.name}: {exc}")
 
           if len(candidates) != 1:
               raise SystemExit(
                   "Could not uniquely identify the base game's title ID. "
                   f"Candidates found: {sorted(candidates)}. "
-                  "Check the base NSP and its ticket/filename."
+                  "Re-run the workflow and fill in the profile_id input."
               )
 
           print(next(iter(candidates)))
           PY
-          )"
+
+          DETECTED_ID=""
+          if [[ -n "${PROFILE_OVERRIDE:-}" ]]; then
+            echo "profile_id override provided; skipping auto-detection."
+          else
+            DETECTED_ID="$(python "$DETECT_PY" "$GAME_DIR" "$WORK/prod.keys")"
+          fi
 
           PROFILE_ID="${PROFILE_OVERRIDE:-$DETECTED_ID}"
           PROFILE_ID="$(echo "$PROFILE_ID" | tr '[:lower:]' '[:upper:]')"
@@ -684,7 +834,7 @@ jobs:
             exit 1
           fi
 
-          echo "Detected base title ID: $DETECTED_ID"
+          echo "Detected base title ID: ${DETECTED_ID:-n/a (override used)}"
           echo "Shader profile ID: $PROFILE_ID"
           echo "DM_GAME=$PROFILE_ID" >> "$GITHUB_ENV"
           echo "DETECTED_TITLE_ID=$DETECTED_ID" >> "$GITHUB_ENV"
@@ -768,6 +918,7 @@ jobs:
           else
             echo "::warning::This nxnative version has no option to keep the RomFS out of the IPA; the IPA will contain the game files."
           fi
+
           # Animal Crossing: 60 fps is a separate IPA (--acnh-speedfix, tmouh/acnh-60fps v1.4.6, CC BY-NC 4.0, fetched here, not stored in the repository);
           # otherwise the profile's switchable ExeFS code mods (dm/games/<id>/mods, --exefs-mods: Ultrawide for ACNH). The two cannot be combined
           if [[ "$DM_GAME" == "01006F8002326000" && "${{ inputs.acnh_60fps }}" == "true" ]]; then
@@ -778,7 +929,6 @@ jobs:
             EXTRA_ARGS+=(--exefs-mods "$GITHUB_WORKSPACE/dm/games/$DM_GAME/mods")
             echo "Using: --exefs-mods dm/games/$DM_GAME/mods"
           fi
-
           BUILD_BUDGET="${BUILD_BUDGET_SECONDS:-16200}"
           set +e
           python scripts/build_ipa_from_nsp.py \
