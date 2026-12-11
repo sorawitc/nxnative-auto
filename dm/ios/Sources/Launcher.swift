@@ -199,6 +199,7 @@ private struct LauncherView: View {
                         if PrewarmUpload.available { PrewarmUploadRow() }
                     }
                 }
+                ModsRow()   // nxnative-auto: mods (ModsLauncher.swift)
                 Box(inset: false) {
                     AdvancedNavRow(changed: advancedChangedCount, open: openAdvanced)
                 }
@@ -295,6 +296,7 @@ private struct LauncherView: View {
     private func go(_ choice: String?) {
         asking = nil
         AccountUsers.applyToEnv()
+        ModStore.applyEnv()   // nxnative-auto: mods (ModsLauncher.swift)
         if let choice { setenv("DM_SAVE_SYNC_CHOICE", choice, 1); fputs("launcher: DM_SAVE_SYNC_CHOICE=\(choice)\n", stderr) }
         play()
     }
