@@ -16,7 +16,7 @@ settings = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(settings)
 
 BOTW, WONDER = '01007EF00011E000', '010015100B514000'
-PERFORMANCE_NVN = ['DM_PRESENT_SNAP', 'DM_PSO_MTL4', 'DM_PSO_PREBUILD', 'DM_PSO_WARM_MAX', 'DM_NVN_ENC_THREAD', 'DM_FPS_HOLD', 'DM_METAL_HUD']
+PERFORMANCE_NVN = ['DM_PRESENT_SNAP', 'DM_PSO_MTL4', 'DM_PSO_PREBUILD', 'DM_PSO_WARM_MAX', 'DM_NVN_ENC_THREAD', 'DM_FPS_HOLD', 'DM_METAL_HUD', 'DM_THERMAL_CAP']   # nxnative-auto: the thermal cap row (iOS)
 
 
 def build(gid, api, platform=None):
@@ -216,7 +216,7 @@ class LauncherSettingsTests(unittest.TestCase):
     def test_iphone_switches_only_on_the_iphone(self):   # the frame-rate counter, touch feedback and menu button are the iOS front end's (front_ios.m, DmGamepad.m)
         ios, mac = build(BOTW, 'nvn'), build(BOTW, 'nvn', 'mac')
         self.assertEqual(build(BOTW, 'nvn', 'ios').keys(), ios.keys())   # ios when unset
-        self.assertEqual(set(ios) - set(mac), {'DM_SHOW_FPS', 'DM_TOUCH_HAPTICS', 'DM_MENU_BUTTON', 'DM_ROTATION', 'DM_VIEWPORT_CUSTOM', 'DM_VIEWPORT_SCALE', 'DM_VIEWPORT_X', 'DM_VIEWPORT_Y'})
+        self.assertEqual(set(ios) - set(mac), {'DM_SHOW_FPS', 'DM_TOUCH_HAPTICS', 'DM_MENU_BUTTON', 'DM_ROTATION', 'DM_VIEWPORT_CUSTOM', 'DM_VIEWPORT_SCALE', 'DM_VIEWPORT_X', 'DM_VIEWPORT_Y', 'DM_THERMAL_CAP'})   # nxnative-auto: the thermal cap row
         menu = ios['DM_MENU_BUTTON']
         self.assertEqual((menu['section'], menu['kind'], menu['default']), ('Controls', 'choice', 'dim'))
         self.assertEqual(menu['options'], [['dim', 'Dimmed'], ['fade', 'Auto-hide'], ['off', 'Off']])
