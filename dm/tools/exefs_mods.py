@@ -159,6 +159,18 @@ def toggle_of(mod, name):
     return m.group(1), m.group(2)
 
 
+def env_of(mod, name):
+    """[(VAR, value)] of the mod's dm_env.txt: settings the host sets while the mod is on (loader.c code_mods_load; ACNH's SpeedFix needs display pacing at 60 Hz)"""
+    f = mod / 'dm_env.txt'
+    if not f.is_file(): return []
+    out = []
+    for l in f.read_text(encoding='utf-8').splitlines():
+        l = l.strip()
+        if not l or l.startswith('#'): continue
+        m = re.fullmatch(r'(DM_[A-Z0-9_]+)=(\S*)', l)
+        if not m: raise Error(f'{name}/dm_env.txt: <VAR>=<value> lines, VAR a host setting: {l[:60]!r}')
+        out.append((m.group(1), m.group(2)))
+    return out
 def find_one(name, mod, builds):
     """{module: [(mod name, label, records)]} of one mod, and the report lines of what it holds that is not used"""
     got, notes = {}, []
@@ -240,6 +252,7 @@ class Mod(NamedTuple):
     toggle: tuple    # (VAR, value) or None
     romfs: Path      # or None
     entries: dict    # {module: [(mod name, label, records)]}
+    env: list = []   # [(VAR, value)] of its dm_env.txt, set by the host while it is on
 
 
 class Plan(NamedTuple):
@@ -262,10 +275,10 @@ def plan(mods_dirs, modules, out):
         if not entries:
             if romfs_of(root): lines.append(f'{name}: no code patch for this build; its romfs is not packaged (romfs mods are added on the phone)')
             continue
-        found.append((name, toggle_of(root, name), romfs_of(root), entries))
+        found.append((name, toggle_of(root, name), romfs_of(root), entries, env_of(root, name)))
     switchable = [f for f in found if f[1]]; always = [f for f in found if not f[1]]
     if len(switchable) > 26: raise Error('more than 26 switchable code mods')
-    mods = [Mod(chr(ord('a') + i), n, t, r, e) for i, (n, t, r, e) in enumerate(switchable)] + [Mod('', n, None, r, e) for n, _, r, e in always]
+    mods = [Mod(chr(ord('a') + i), n, t, r, e, v) for i, (n, t, r, e, v) in enumerate(switchable)] + [Mod('', n, None, r, e, v) for n, _, r, e, v in always]
     for x in mods: lines.append(f'{x.name}: ' + (f'switchable ({x.toggle[0]}={x.toggle[1]}, letter {x.letter})' if x.letter else 'always on') + (', with its romfs' if x.romfs else ''))
     base, variants, fp = dict(modules), [], []
     if mods: out.mkdir(parents=True, exist_ok=True)
@@ -281,6 +294,8 @@ def plan(mods_dirs, modules, out):
             variants.append((m, letters, out / f'{m}{letters}'))
         fp += [f'{m} {x.letter} {x.name}/{lab} {hashlib.sha256(repr(r).encode()).hexdigest()}' for x in mods for _, lab, r in x.entries.get(m, [])]
     fp += [f'toggle {x.letter} {x.toggle}' for x in mods]
+    fp += [f'env {x.letter} {k}={v}' for x in mods for k, v in x.env]
+    fp += [f'romfs {x.letter} {p.relative_to(x.romfs).as_posix()} {p.stat().st_size}' for x in mods if x.romfs for p in sorted(x.romfs.rglob('*')) if p.is_file()]
     return Plan(base, variants, mods, lines, '\n'.join(fp))
 
 
@@ -295,6 +310,7 @@ def write_table(p, out_dir):
         rf = '-'
         if x.romfs: shutil.copytree(x.romfs, cm / key / 'romfs', ignore=shutil.ignore_patterns('.*', '__MACOSX')); rf = f'code_mods/{key}/romfs'
         rows.append('\t'.join(['mod', x.letter or '-', f'{x.toggle[0]}={x.toggle[1]}' if x.toggle else '-', rf, x.name.replace('\t', ' ')]))
+    rows += ['\t'.join(['env', x.letter or '-', f'{k}={v}']) for x in p.mods for k, v in x.env]   # env <letter or -> <VAR>=<value>: set while the mod is on
     rows += ['\t'.join(['variant', m, letters]) for m, letters, _ in p.variants]
     (out_dir / 'code_mods.tsv').write_text('\n'.join(rows) + '\n')
 

@@ -2250,6 +2250,11 @@ def rewrite(py, repo, exe_dir, out, env, logs, g, provisional=False, *, romfs=No
     # setting's value) makes copies, rewritten as <module><letters> (maina, mainab), all embedded; the host maps the one for the settings at Play (loader.c code_mods). A copy keeps
     # its module's build ID, so the profile's cuts apply to each
     emods = [d for d in (env.get('DM_EXEFS_MODS') or '').split(os.pathsep) if d]
+    sf60 = env.get('DM_ACNH60_SPEEDFIX')   # --acnh-speedfix-mod: tmouh's SpeedFix as a switchable code mod, its folder made from this extraction (dm/tools/acnh60_mod.py)
+    if sf60:
+        import acnh60_mod
+        try: emods.append(str(acnh60_mod.make(Path(sf60), exe_dir.parent, out.with_name(out.name + '.acnh60'))))
+        except (OSError, ValueError) as e: raise BuildError(f'Animal Crossing 60 fps code mod: {e}') from None
     efp, cplan, vmod = '', None, {}   # vmod: copy name -> the module it is a copy of
     if emods:
         import exefs_mods
@@ -2300,6 +2305,12 @@ def rewrite(py, repo, exe_dir, out, env, logs, g, provisional=False, *, romfs=No
             if f.name.startswith(m + '.'): f.rename(tmp / (v + f.name[len(m):]))
         rmtree(outdir(v))
     if cplan: exefs_mods.write_table(cplan, tmp)   # code_mods.tsv and the switchable mods' romfs (build_ipa.sh puts them in the app)
+    if sf60 and cplan:   # as prepare_acnh_60.py checks its variant: the rewriter left every SpeedFix record in each copy that has it
+        x = next((x for x in cplan.mods if x.name == acnh60_mod.NAME), None)
+        for v, m in vmod.items():
+            if x and x.letter and x.letter in v[len(m):]:
+                try: acnh60_mod.verify(tmp / f'{v}.patched.bin', Path(emods[-1]))
+                except ValueError as e: PROG.end(ok=False); raise BuildError(f'Animal Crossing 60 fps code mod, {v}: {e}') from None
     missing = missing_rewrite_outputs(tmp, names, manifest.is_file())
     if missing:
         PROG.end(ok=False)
@@ -4155,6 +4166,8 @@ def parse_args(argv):
     ap.add_argument('--acnh-speedfix', type=Path, metavar='DIR', help='opt in to Animal Crossing 60 fps on iOS using a checkout of tmouh/acnh-60fps v1.4.6')
     ap.add_argument('--romfs-overlay', action='append', metavar='DIR', help='iOS: mod folder(s) of game files (each a RomFS root, as DM_ROMFS_OVERLAY takes one) packed into the app and layered over its RomFS, in priority order: the first wins (repeatable or :-separated)')
     ap.add_argument('--exefs-patches', action='append', metavar='DIR', help='folder(s) of Atmosphère/IPSwitch ExeFS code patches (*.ips, *.pchtxt) to bake into modules before rewriting, in priority order (repeatable or :-separated; default: EXEFS_PATCHES / DM_EXEFS_PATCHES)')
+    ap.add_argument('--acnh-speedfix-mod', type=Path, metavar='DIR', help='iOS, Animal Crossing: tmouh/acnh-60fps v1.4.6 (a checkout) as a switchable code mod: the launcher offers '
+                    '60 fps (SpeedFix) beside the other code mods (--exefs-mods: Ultrawide), instead of the separate 60 fps IPA of --acnh-speedfix')
     ap.add_argument('--exefs-mods', action='append', metavar='DIR', help='folder(s) of ExeFS code mods (dm/tools/exefs_mods.py): <mod>/exefs/<build ID>.ips | .pchtxt; a mod with dm_toggle.txt '
                     '(<VAR>=<value>) is switchable from the launcher (each combination is embedded, the host maps the one picked at Play), one without it is always on (repeatable or :-separated)')
     ap.add_argument('--platform', choices=('ios', 'mac', 'mac-app'), help='ios = the IPA (or the Xcode project); mac = for development: build only what running the game on this Mac needs (the Mac shaders and the Mac host, '
@@ -4487,6 +4500,13 @@ def _main(args, cleanup):
     emods = [str(Path(d).expanduser().resolve()) for item in (getattr(args, 'exefs_mods', None) or []) for d in exefs_patch.split_dirs(item)]
     for d in emods:
         if not Path(d).is_dir(): raise BuildError(f'--exefs-mods folder does not exist: {d}')
+    sf60 = getattr(args, 'acnh_speedfix_mod', None)
+    if sf60 is not None:
+        sf60 = sf60.expanduser().resolve()
+        if not sf60.is_dir(): raise BuildError(f'--acnh-speedfix-mod checkout does not exist: {sf60}')
+        if speedfix is not None: raise BuildError('--acnh-speedfix-mod and --acnh-speedfix are two ways to the same 60 fps: pick one')
+        env['DM_ACNH60_SPEEDFIX'] = str(sf60); say(f'Animal Crossing 60 fps as a switchable code mod: {sf60}')
+    else: env.pop('DM_ACNH60_SPEEDFIX', None)
     if emods and speedfix is not None:
         raise BuildError('--exefs-mods cannot be combined with --acnh-speedfix: the 60 fps variant rewrites main alone, and a code mod\'s copy of main would run without it')
     if emods: env['DM_EXEFS_MODS'] = os.pathsep.join(emods); say(f'ExeFS code mods: {", ".join(emods)}')

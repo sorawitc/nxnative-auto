@@ -531,6 +531,10 @@ static void code_mods_load(const char *dir) {
             if (!c->letter) LOG("code mod %s: always on", c->name);
             else LOG("code mod %s: %s (on with %s=%s; the setting is %s)", c->name, c->on ? "on" : "off", c->var, c->val, now && *now ? now : "unset");
             if (c->on && c->romfs[0]) { if (romfs[0]) strlcat(romfs, ":", sizeof romfs); strlcat(romfs, c->romfs, sizeof romfs); }
+        } else if (n >= 3 && !strcmp(t[0], "env")) {   // env <letter or -> <VAR>=<value>: a setting the mod needs while it is on (its dm_env.txt); after the mod rows
+            char *eq = strchr(t[2], '=');
+            int on = 0; for (int i = 0; i < g_ncm; i++) if (g_cm[i].letter == (strcmp(t[1], "-") ? t[1][0] : 0) && g_cm[i].on) on = 1;
+            if (eq && on) { *eq = 0; setenv(t[2], eq + 1, 1); LOG("code mods: %s=%s (a code mod that is on sets it)", t[2], eq + 1); }
         } else if (n >= 3 && !strcmp(t[0], "variant") && g_ncmv < (int)(sizeof g_cmv / sizeof *g_cmv)) {
             strlcpy(g_cmv[g_ncmv].module, t[1], sizeof g_cmv[0].module); strlcpy(g_cmv[g_ncmv].letters, t[2], sizeof g_cmv[0].letters); g_ncmv++;
         }

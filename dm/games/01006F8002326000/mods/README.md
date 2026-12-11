@@ -5,4 +5,4 @@ Switchable ExeFS code mods (`dm/tools/exefs_mods.py`). Pass this folder to the N
 |---|---|---|
 | `ACNH Ultrawide (iPhone 19.5x9)/` | **Ultrawide** (`DM_ULTRAWIDE=1`) | The ACNH 3.0.3 21:9 Ultrawide v2 patch (MIT No Attribution), its target ratio changed from 43:18 to 19.5:9 for iPhone screens (noted at the top of its `.pchtxt`) |
 
-For 60 fps use the NSP script's `--acnh-speedfix` instead (a separate IPA). It cannot be combined with `--exefs-mods`: the 60 fps variant rewrites `main` alone, and a mod's copy of `main` would run without it.
+60 fps: `--acnh-speedfix-mod <tmouh/acnh-60fps v1.4.6 checkout>` adds SpeedFix as one more switchable code mod (`dm/tools/acnh60_mod.py` makes its folder from the checkout and this extraction's RomFS; it is never stored here). The launcher then offers **60 fps (SpeedFix)** (`DM_ACNH60`) and **Ultrawide**, each on or off: four copies of `main` go into the app. The separate 60 fps IPA of `--acnh-speedfix` cannot be combined with `--exefs-mods`.
