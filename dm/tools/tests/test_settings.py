@@ -84,4 +84,21 @@ class UpscalerSetting(unittest.TestCase):
                 self.assertEqual(bool(up),shown,gid)
                 if up:self.assertEqual((up[0]['default'],up[0]['options']),('game',[['game',"Game's own"],['metalfx','MetalFX']]))
 
+
+
+class UnrealResolutionRows(unittest.TestCase):   # nxnative-auto: the launcher offers the host's Unreal cvar writes (hle_fpslock.c) only when main names those variables
+    def test_unreal_resolution_controls_need_their_named_cvars(self):
+        game = '01004BC0166CC000'
+        with tempfile.TemporaryDirectory() as tmp, patch.object(settings.nacp, 'languages', return_value=['en-US']):
+            table = Path(tmp) / 'main.fixups.tsv'
+            def rows(): return {s['env']: s for s in settings.build(game, tmp, 'unused')['settings']}
+            table.write_text('# UE_CVAR:r.DynamicRes.OperationMode\t0x1\n')
+            self.assertNotIn('DM_DYNAMIC_RESOLUTION', rows())
+            dr = '# UE_CVAR:r.DynamicRes.OperationMode\t0x1\n# UE_CVAR:r.DynamicRes.FrameTimeBudget\t0x2\n# UE_CVAR:r.DynamicRes.MinScreenPercentage\t0x3\n'
+            table.write_text(dr)
+            listed = rows()
+            self.assertIn('DM_DYNAMIC_RESOLUTION', listed); self.assertNotIn('DM_RENDER_SCALE', listed)
+            table.write_text(dr + '# UE_CVAR:r.ScreenPercentage\t0x4\n')
+            listed = rows()
+            self.assertIn('DM_DYNAMIC_RESOLUTION', listed); self.assertIn('DM_RENDER_SCALE', listed)
 if __name__=='__main__':unittest.main()
