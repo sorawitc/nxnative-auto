@@ -423,6 +423,89 @@ static void fromsoft_flipper_tick(int target, const char *src) {
 
 // The running main's engine limiters, found once: by the first present (dm_fps_lock_tick) or by the graphics layer's present cap, which may ask first (dm_fps_lock_engine, from the acquire)
 static lock_t ue[4], target_lock, monolith_lock, unity_tfr, unity_nvn[2], fb_reg_lock; static const lock_t *rows[MAX_LOCKS]; static int nrow, nier, ue_missing, startup_interval; static uint8_t *base; static uint32_t display;
+// ---- nxnative-auto: Unreal render scale and dynamic resolution (from raccoon-mortgage-simulator 730780954) ----
+// Unreal's own dynamic resolution (DM_DYNAMIC_RESOLUTION=1) at a frame-rate cap: the engine scales the 3D views' ScreenPercentage to hold its frame time budget, and the present
+// upscales the smaller picture. The three variables are the ones the community FPSLocker patch of this game drives (r.DynamicRes.FrameTimeBudget = 1000 / fps), found by their
+// registered names in any Unreal 4 / 5 main (dm/tools/ue_cvar.py). Mode 1 scales the screen percentage; the budget takes DM_UE_DR_BUDGET ms, default the cap's frame time less
+// 2 ms of slack up to a floor of 6 (too tight and the scale oscillates at its floor every frame); DM_UE_DR_MIN is the resolution's floor in percent, default 60. A game whose
+// device profile left the system off reads these back through the same variables, so no build knows its defaults
+static struct { uint64_t mode, budget, low, max; int on, said_opmode, said_budget, said_low, said_max; } udr;
+static struct { uint64_t percent, max, min; int on, said_pct, said_max, said_min; float scale; } urs;   // ue_render_scale_tick (below): owns the percentage's bounds when a render scale is set, so the dynamic resolution leaves them then
+static const char *ue_dr_var(const char *name, uint64_t *off) {
+    *off = 0;
+    for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main"))
+        for (int k = 0; k < g_mod[i].n_ue_cvar; k++) if (!strcmp(g_mod[i].ue_cvar[k].name, name)) { *off = g_mod[i].ue_cvar[k].off; return name; }
+    return NULL;
+}
+static void ue_dr_put(uint64_t obj_off, float value, const char *what, int *said) {
+    uint64_t val = 0; uint8_t *mb = NULL;
+    for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) mb = g_mod[i].base;
+    if (!mb || !rd((uint64_t)(uintptr_t)(mb + obj_off + 0x10), &val, sizeof val) || !val) return;   // the variable's object is not created yet
+    for (int c = 0; c < 2; c++) {   // the game thread's copy, then the render thread's
+        float *p = (float *)(uintptr_t)(val + 4 * (uint64_t)c), cur;
+        if (!rd((uint64_t)(uintptr_t)p, &cur, sizeof cur) || cur == value) continue;
+        dm_guest_write_prepare(p, sizeof *p); __atomic_store_n((uint32_t *)p, *(uint32_t *)&value, __ATOMIC_RELAXED);
+        if (*said < 4) { (*said)++; LOG("main: Unreal %s (%s thread) %g -> %g (DM_DYNAMIC_RESOLUTION)", what, c ? "render" : "game", cur, value); }
+    }
+}
+static void ue_dynamic_resolution_tick(int target) {
+    static int state = -1, want, budget, low;
+    if (!state) return;
+    if (state < 0) {
+        state = 0;
+        const char *e = getenv("DM_DYNAMIC_RESOLUTION");
+        // Without a cap the game has no budget to hold: the scaling would only lower the picture
+        want = e && !strcmp(e, "1") && target > 0;
+        if (e && !strcmp(e, "1") && !target) LOG("[RED] DM_DYNAMIC_RESOLUTION=1 needs a frame-rate cap (DM_FPS_TARGET / the profile's fps_target); left off");
+        if (!want) return;
+        uint64_t om = 0, fb = 0, mn = 0, mx = 0;
+        if (!ue_dr_var("r.DynamicRes.OperationMode", &om) || !ue_dr_var("r.DynamicRes.FrameTimeBudget", &fb) || !ue_dr_var("r.DynamicRes.MinScreenPercentage", &mn)) {
+            LOG("[RED] DM_DYNAMIC_RESOLUTION: main has no complete Unreal dynamic resolution (ue_cvar.py NAMES); full resolution stays");
+            return;
+        }
+        ue_dr_var("r.DynamicRes.MaxScreenPercentage", &mx);   // optional: a build without it scales up to its percentage's own ceiling
+        udr.mode = om; udr.budget = fb; udr.low = mn; udr.max = mx; udr.on = 1; state = 1;
+        const char *b = getenv("DM_UE_DR_BUDGET"); budget = b && *b ? atoi(b) : 0;
+        if (!budget) { budget = 1000 / target - 2; if (budget < 6) budget = 6; }
+        const char *m = getenv("DM_UE_DR_MIN"); low = m && *m ? atoi(m) : 60;
+        if (low < 10 || low > 100) { LOG("[RED] DM_UE_DR_MIN=%s: a percentage from 10 to 100; the floor is 60", m); low = 60; }
+        LOG("main: Unreal dynamic resolution on: screen-percentage mode, frame time budget %d ms at %d fps, the resolution's floor %d%%", budget, target, low);
+    }
+    ue_dr_put(udr.mode, 1.0f, "r.DynamicRes.OperationMode", &udr.said_opmode);   // mode 1: the screen percentage the engine's feedback scales
+    ue_dr_put(udr.budget, (float)budget, "r.DynamicRes.FrameTimeBudget", &udr.said_budget);
+    if (!urs.on) {   // a render scale owns the percentage's bounds (ue_render_scale_tick below); without one the floor is DM_UE_DR_MIN and the ceiling stays 100
+        ue_dr_put(udr.low, (float)low, "r.DynamicRes.MinScreenPercentage", &udr.said_low);
+        if (udr.max) ue_dr_put(udr.max, 100.0f, "r.DynamicRes.MaxScreenPercentage", &udr.said_max);
+    }
+}
+
+// The 3D views' render size in an Unreal main (DM_RENDER_SCALE 0.5 to 1.0, the launcher's Render scale): r.ScreenPercentage holds the views' size as a percent of the output
+// (100 = the game's own), and with the dynamic resolution on its bounds follow: the engine scales between them, so the scale becomes the ceiling and its floor keeps
+// half of it (r.DynamicRes.MaxScreenPercentage / MinScreenPercentage, hle_uecvar.c writes none of them: they belong to the picture, not the pool). The stub games keep (TOTK,
+// BotW, Ocarina) read the frame-step state page instead; an Unreal main has no stub, and nothing reads DM_RENDER_SCALE there without this
+static void ue_render_scale_tick(void) {
+    static int state = -1;
+    if (!state) return;
+    if (state < 0) {
+        state = 0;
+        const char *rs = getenv("DM_RENDER_SCALE");
+        float sc = rs ? strtof(rs, NULL) : 0.0f;
+        if (!rs || !*rs || sc == 1.0f) return;   // unset or full size: the game's own value stays
+        if (!(sc >= 0.5f && sc < 1.0f)) { LOG("[RED] DM_RENDER_SCALE=%s: an Unreal main takes 0.5 to below 1.0 here (lower its picture, never raise it); the game's size stays", rs); return; }
+        uint64_t pc = 0, mx = 0, mn = 0;
+        if (!ue_dr_var("r.ScreenPercentage", &pc)) { LOG("[RED] DM_RENDER_SCALE: main has no r.ScreenPercentage (ue_cvar.py NAMES); the game's size stays"); return; }
+        ue_dr_var("r.DynamicRes.MaxScreenPercentage", &mx);   // optional: a game without its dynamic resolution variables keeps the scale alone
+        ue_dr_var("r.DynamicRes.MinScreenPercentage", &mn);
+        urs.percent = pc; urs.max = mx; urs.min = mn; urs.scale = sc; urs.on = 1; state = 1;
+        LOG("main: Unreal render scale %.2f: r.ScreenPercentage %g%%, the dynamic resolution between %g%% and %g%% (DM_RENDER_SCALE)", sc, sc * 100.0f,
+            mx ? (sc * 50.0f < 10.0f ? 10.0f : sc * 50.0f) : 0.0f, sc * 100.0f);
+    }
+    float pct = urs.scale * 100.0f, low = pct * 0.5f; if (low < 10.0f) low = 10.0f;
+    ue_dr_put(urs.percent, pct, "r.ScreenPercentage", &urs.said_pct);
+    if (urs.max) ue_dr_put(urs.max, pct, "r.DynamicRes.MaxScreenPercentage", &urs.said_max);
+    if (urs.min) ue_dr_put(urs.min, low, "r.DynamicRes.MinScreenPercentage", &urs.said_min);
+}
+
 static pthread_once_t g_found = PTHREAD_ONCE_INIT;
 static void lock_find(void) {
     for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) {
@@ -551,6 +634,8 @@ void dm_fps_lock_tick(void) {
     }
     if (fb.n) fb_tick(target, src);
     if (uq.base) unity_vsync_tick(target, src);
+    ue_dynamic_resolution_tick(target);   // nxnative-auto: Unreal's own screen-percentage controller, opt-in per run, independent of the rows
+    ue_render_scale_tick();               // nxnative-auto: and the picture's size below the cap (DM_RENDER_SCALE), whether or not the controller runs
     if (lanoire.base) lanoire_tick(target, src);
     if (fs_flip.base) fromsoft_flipper_tick(target, src);
     for (int r = 0; r < nrow; r++) {
