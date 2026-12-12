@@ -192,6 +192,7 @@ jobs:
             set +e
             response="$(
               curl \
+                --globoff \
                 --silent \
                 --show-error \
                 --fail \
@@ -299,6 +300,7 @@ jobs:
             set +e
             response="$(
               curl \
+                --globoff \
                 --silent \
                 --show-error \
                 --location \
