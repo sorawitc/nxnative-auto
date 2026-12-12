@@ -153,8 +153,14 @@ jobs:
 
       # ============================================================
       # DOWNLOAD: Google Drive + OneDrive
-      # Supports OneDrive short links such as:
-      # https://1drv.ms/u/c/<context>/<sharing-token>
+      #
+      # OneDrive:
+      # - Supports 1drv.ms/u/c/... sharing URLs
+      # - Tries the original sharing URL first
+      # - Tries download=1
+      # - Tries the OneDrive Shares API
+      # - Uses redirect resolution as the final fallback
+      # - Rejects login.live.com and HTML responses
       # ============================================================
       - name: Download game files and keys
         env:
@@ -181,13 +187,15 @@ jobs:
             local output="$2"
             local response
             local content_type
+            local http_status
             local curl_status
             local cookie_jar
+            local effective_host
 
             cookie_jar="$(mktemp)"
-
-            EFFECTIVE_URL=""
             response=""
+
+            rm -f "$output"
 
             set +e
             response="$(
@@ -198,16 +206,17 @@ jobs:
                 --fail \
                 --location \
                 --max-redirs 15 \
-                --retry 3 \
+                --retry 2 \
                 --retry-delay 2 \
                 --connect-timeout 30 \
+                --max-time 21600 \
                 --user-agent 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36 Edg/129.0.0.0' \
                 --header 'Accept: */*' \
                 --header 'Accept-Language: en-US,en;q=0.9' \
                 --cookie-jar "$cookie_jar" \
                 --cookie "$cookie_jar" \
                 --output "$output" \
-                --write-out '%{content_type}\n%{url_effective}' \
+                --write-out '%{http_code}\n%{content_type}\n%{url_effective}' \
                 "$url"
             )"
             curl_status=$?
@@ -221,19 +230,44 @@ jobs:
               return 1
             fi
 
-            content_type="${response%%$'\n'*}"
-            EFFECTIVE_URL="${response#*$'\n'}"
+            http_status="$(printf '%s' "$response" | sed -n '1p')"
+            content_type="$(printf '%s' "$response" | sed -n '2p')"
+            EFFECTIVE_URL="$(printf '%s' "$response" | sed -n '3p')"
 
-            echo "Response content type: ${content_type:-unknown}" >&2
-            echo "Resolved download host: $(python - "$EFFECTIVE_URL" <<'PY'
+            effective_host="$(
+              python - "$EFFECTIVE_URL" <<'PY'
           import sys
           from urllib.parse import urlparse
-          print(urlparse(sys.argv[1]).hostname or "unknown")
+          print((urlparse(sys.argv[1]).hostname or "").lower())
           PY
-          )" >&2
+            )"
+
+            echo "HTTP status: ${http_status:-unknown}" >&2
+            echo "Response content type: ${content_type:-unknown}" >&2
+            echo "Resolved download host: ${effective_host:-unknown}" >&2
+
+            if [[ "$http_status" != "200" && "$http_status" != "206" ]]; then
+              echo "Rejected: unexpected HTTP status." >&2
+              rm -f "$output"
+              return 1
+            fi
+
+            case "$effective_host" in
+              login.live.com|login.microsoftonline.com|account.live.com)
+                echo "Rejected: redirected to a Microsoft login endpoint." >&2
+                rm -f "$output"
+                return 1
+                ;;
+            esac
 
             if [[ "$content_type" == text/html* ]]; then
               echo "Rejected: server returned text/html." >&2
+              rm -f "$output"
+              return 1
+            fi
+
+            if [[ ! -s "$output" ]]; then
+              echo "Rejected: downloaded file is empty." >&2
               rm -f "$output"
               return 1
             fi
@@ -258,13 +292,7 @@ jobs:
           raise SystemExit(1)
           PY
             then
-              echo "Rejected: downloaded content looks like an HTML page." >&2
-              rm -f "$output"
-              return 1
-            fi
-
-            if [[ ! -s "$output" ]]; then
-              echo "Rejected: downloaded file is empty." >&2
+              echo "Rejected: downloaded content looks like an HTML/XML page." >&2
               rm -f "$output"
               return 1
             fi
@@ -276,19 +304,16 @@ jobs:
           # --------------------------------------------------------
           # Resolve a OneDrive sharing URL by following redirects.
           #
-          # Important:
-          # Do not append download=1 to the 1drv.ms short URL before
-          # resolving it. This can cause the short-link redirect to
-          # fail on newer OneDrive sharing URL formats.
-          #
-          # A one-byte Range request avoids downloading the whole
-          # file during URL resolution.
+          # This is a fallback only. A Range request can sometimes
+          # return a login endpoint even when the original sharing
+          # link works in a browser.
           # --------------------------------------------------------
           resolve_onedrive_url() {
             local original_url="$1"
             local response
             local http_status
             local effective_url
+            local effective_host
             local cookie_jar
             local curl_status
 
@@ -342,20 +367,32 @@ jobs:
               return 1
             fi
 
-            if [[ "$effective_url" == https://1drv.ms/* ]]; then
+            effective_host="$(
+              python - "$effective_url" <<'PY'
+          import sys
+          from urllib.parse import urlparse
+          print((urlparse(sys.argv[1]).hostname or "").lower())
+          PY
+            )"
+
+            case "$effective_host" in
+              login.live.com|login.microsoftonline.com|account.live.com)
+                echo "Resolver ended at a Microsoft login page; rejecting this URL." >&2
+                return 1
+                ;;
+            esac
+
+            if [[ "$effective_host" == "1drv.ms" ]]; then
               echo "OneDrive URL did not resolve beyond 1drv.ms." >&2
               return 1
             fi
 
             echo "OneDrive URL successfully resolved." >&2
-
-            # stdout contains ONLY the resolved URL.
             printf '%s\n' "$effective_url"
           }
 
           # --------------------------------------------------------
-          # Add download=1 to a resolved URL without destroying
-          # existing query parameters.
+          # Add download=1 without discarding existing query params.
           # --------------------------------------------------------
           make_download_url() {
             python - "$1" <<'PY'
@@ -390,6 +427,32 @@ jobs:
           }
 
           # --------------------------------------------------------
+          # Build the OneDrive Shares API URL.
+          #
+          # This is an unauthenticated fallback attempt. It may not
+          # work for every OneDrive tenant or sharing-link format.
+          # --------------------------------------------------------
+          make_onedrive_api_url() {
+            python - "$1" <<'PY'
+          import base64
+          import sys
+
+          url = sys.argv[1].strip()
+
+          encoded = base64.urlsafe_b64encode(
+              url.encode("utf-8")
+          ).decode("ascii").rstrip("=")
+
+          print(
+              "https://api.onedrive.com/v1.0/shares/"
+              + "u!"
+              + encoded
+              + "/root/content"
+          )
+          PY
+          }
+
+          # --------------------------------------------------------
           # Identify provider and download the requested file.
           # --------------------------------------------------------
           download_file() {
@@ -400,6 +463,7 @@ jobs:
             local file_id
             local resolved_url
             local download_url
+            local api_url
             local result
 
             if [[ -z "${url:-}" ]]; then
@@ -459,7 +523,7 @@ jobs:
             echo "Downloading $(basename "$output")..."
             echo "Provider: $source_type"
 
-            rm -f "$temporary_output"
+            rm -f "$temporary_output" "$output"
 
             # Google Drive
             if [[ "$source_type" == "google" ]]; then
@@ -472,45 +536,81 @@ jobs:
 
             # OneDrive
             elif [[ "$source_type" == "onedrive" ]]; then
-              echo "Using OneDrive redirect resolver..."
+              echo "Using OneDrive multi-strategy downloader..."
 
-              resolved_url=""
+              # Strategy 1:
+              # Try the original sharing URL first.
+              echo ""
+              echo "[OneDrive 1/4] Trying original sharing URL..."
 
-              if resolved_url="$(resolve_onedrive_url "$url")"; then
-                echo "Trying resolved OneDrive URL..."
-
-                if download_candidate "$resolved_url" "$temporary_output"; then
-                  mv "$temporary_output" "$output"
-
-                else
-                  rm -f "$temporary_output"
-
-                  echo "Direct resolved URL failed. Trying download=1..."
-
-                  download_url="$(make_download_url "$resolved_url")"
-
-                  if download_candidate "$download_url" "$temporary_output"; then
-                    mv "$temporary_output" "$output"
-                  else
-                    rm -f "$temporary_output"
-                    echo "::error::OneDrive resolved URL could not be downloaded."
-                    echo "::error::The link may require authentication or may not provide public file access."
-                    exit 1
-                  fi
-                fi
+              if download_candidate "$url" "$temporary_output"; then
+                mv "$temporary_output" "$output"
 
               else
-                echo "Redirect resolution failed. Trying original sharing URL as fallback..."
+                rm -f "$temporary_output"
+
+                # Strategy 2:
+                # Try original URL with download=1.
+                echo ""
+                echo "[OneDrive 2/4] Trying original URL with download=1..."
 
                 download_url="$(make_download_url "$url")"
 
                 if download_candidate "$download_url" "$temporary_output"; then
                   mv "$temporary_output" "$output"
+
                 else
                   rm -f "$temporary_output"
-                  echo "::error::OneDrive could not resolve or download this sharing link."
-                  echo "::error::Check that the link is a file link and sharing is set to Anyone with the link."
-                  exit 1
+
+                  # Strategy 3:
+                  # Try the OneDrive Shares API.
+                  echo ""
+                  echo "[OneDrive 3/4] Trying OneDrive Shares API..."
+
+                  api_url="$(make_onedrive_api_url "$url")"
+
+                  if download_candidate "$api_url" "$temporary_output"; then
+                    mv "$temporary_output" "$output"
+
+                  else
+                    rm -f "$temporary_output"
+
+                    # Strategy 4:
+                    # Resolve redirect only as the final fallback.
+                    echo ""
+                    echo "[OneDrive 4/4] Trying redirect resolver..."
+
+                    resolved_url=""
+
+                    if resolved_url="$(resolve_onedrive_url "$url")"; then
+                      echo "Trying resolved OneDrive URL..."
+
+                      if download_candidate "$resolved_url" "$temporary_output"; then
+                        mv "$temporary_output" "$output"
+
+                      else
+                        rm -f "$temporary_output"
+
+                        echo "Resolved URL failed. Trying resolved URL with download=1..."
+
+                        download_url="$(make_download_url "$resolved_url")"
+
+                        if download_candidate "$download_url" "$temporary_output"; then
+                          mv "$temporary_output" "$output"
+                        else
+                          rm -f "$temporary_output"
+                          echo "::error::All OneDrive download strategies failed."
+                          echo "::error::The link may use a redirect or authentication flow that curl cannot access."
+                          exit 1
+                        fi
+                      fi
+
+                    else
+                      echo "::error::OneDrive redirect resolution failed."
+                      echo "::error::All available download strategies have been exhausted."
+                      exit 1
+                    fi
+                  fi
                 fi
               fi
 
