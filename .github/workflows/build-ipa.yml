@@ -1,3 +1,4 @@
+
 name: NxNative - Generic IPA Builder
 
 on:
@@ -150,6 +151,11 @@ jobs:
           python --version
           python -c "import lz4, capstone, fontTools, zbic, cryptography; print('capstone', capstone.__version__)"
 
+      # ============================================================
+      # DOWNLOAD: Google Drive + OneDrive
+      # Supports OneDrive short links such as:
+      # https://1drv.ms/u/c/<context>/<sharing-token>
+      # ============================================================
       - name: Download game files and keys
         env:
           GAME_URL: ${{ secrets.Game_URL }}
@@ -159,69 +165,240 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+
           WORK="$RUNNER_TEMP/nxnative"
           mkdir -p "$WORK"
 
           echo "Disk space before download:"
           df -h "$RUNNER_TEMP"
 
+          # --------------------------------------------------------
+          # Download a candidate URL and reject HTML responses.
+          # EFFECTIVE_URL is set to the final URL after redirects.
+          # --------------------------------------------------------
           download_candidate() {
             local url="$1"
             local output="$2"
             local response
             local content_type
-            local cookie_jar
             local curl_status
+            local cookie_jar
 
             cookie_jar="$(mktemp)"
 
             EFFECTIVE_URL=""
+            response=""
+
+            set +e
             response="$(
-              curl --silent --show-error --fail --location \
-                --retry 3 --connect-timeout 30 \
-                --cookie-jar "$cookie_jar" --cookie "$cookie_jar" \
+              curl \
+                --silent \
+                --show-error \
+                --fail \
+                --location \
+                --max-redirs 15 \
+                --retry 3 \
+                --retry-delay 2 \
+                --connect-timeout 30 \
                 --user-agent 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36 Edg/129.0.0.0' \
-                --header 'Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' \
+                --header 'Accept: */*' \
                 --header 'Accept-Language: en-US,en;q=0.9' \
+                --cookie-jar "$cookie_jar" \
+                --cookie "$cookie_jar" \
                 --output "$output" \
                 --write-out '%{content_type}\n%{url_effective}' \
                 "$url"
             )"
             curl_status=$?
+            set -e
+
             rm -f "$cookie_jar"
 
             if [[ "$curl_status" -ne 0 ]]; then
+              echo "Download candidate failed (curl exit $curl_status)." >&2
+              rm -f "$output"
               return 1
             fi
 
             content_type="${response%%$'\n'*}"
             EFFECTIVE_URL="${response#*$'\n'}"
-            [[ "$content_type" != text/html* ]] \
-              && ! python - "$output" <<'PY'
+
+            echo "Response content type: ${content_type:-unknown}" >&2
+            echo "Resolved download host: $(python - "$EFFECTIVE_URL" <<'PY'
+          import sys
+          from urllib.parse import urlparse
+          print(urlparse(sys.argv[1]).hostname or "unknown")
+          PY
+          )" >&2
+
+            if [[ "$content_type" == text/html* ]]; then
+              echo "Rejected: server returned text/html." >&2
+              rm -f "$output"
+              return 1
+            fi
+
+            if python - "$output" <<'PY'
           import sys
           from pathlib import Path
 
-          prefix = Path(sys.argv[1]).read_bytes()[:2048].lstrip().lower()
-          raise SystemExit(
-              0 if prefix.startswith((b"<!doctype html", b"<html", b"<head"))
-              else 1
+          prefix = Path(sys.argv[1]).read_bytes()[:4096].lstrip().lower()
+
+          html_prefixes = (
+              b"<!doctype html",
+              b"<html",
+              b"<head",
+              b"<body",
+              b"<?xml",
+          )
+
+          if prefix.startswith(html_prefixes):
+              raise SystemExit(0)
+
+          raise SystemExit(1)
+          PY
+            then
+              echo "Rejected: downloaded content looks like an HTML page." >&2
+              rm -f "$output"
+              return 1
+            fi
+
+            if [[ ! -s "$output" ]]; then
+              echo "Rejected: downloaded file is empty." >&2
+              rm -f "$output"
+              return 1
+            fi
+
+            echo "Download candidate accepted ($(du -h "$output" | awk '{print $1}'))." >&2
+            return 0
+          }
+
+          # --------------------------------------------------------
+          # Resolve a OneDrive sharing URL by following redirects.
+          #
+          # Important:
+          # Do not append download=1 to the 1drv.ms short URL before
+          # resolving it. This can cause the short-link redirect to
+          # fail on newer OneDrive sharing URL formats.
+          #
+          # A one-byte Range request avoids downloading the whole
+          # file during URL resolution.
+          # --------------------------------------------------------
+          resolve_onedrive_url() {
+            local original_url="$1"
+            local response
+            local http_status
+            local effective_url
+            local cookie_jar
+            local curl_status
+
+            cookie_jar="$(mktemp)"
+            response=""
+
+            echo "Resolving OneDrive sharing URL..." >&2
+
+            set +e
+            response="$(
+              curl \
+                --silent \
+                --show-error \
+                --location \
+                --max-redirs 15 \
+                --retry 2 \
+                --connect-timeout 30 \
+                --max-time 120 \
+                --range 0-0 \
+                --user-agent 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36 Edg/129.0.0.0' \
+                --header 'Accept: */*' \
+                --cookie-jar "$cookie_jar" \
+                --cookie "$cookie_jar" \
+                --output /dev/null \
+                --write-out '%{http_code}\n%{url_effective}' \
+                "$original_url"
+            )"
+            curl_status=$?
+            set -e
+
+            rm -f "$cookie_jar"
+
+            if [[ "$curl_status" -ne 0 ]]; then
+              echo "OneDrive redirect resolution failed (curl exit $curl_status)." >&2
+              return 1
+            fi
+
+            http_status="${response%%$'\n'*}"
+            effective_url="${response#*$'\n'}"
+
+            echo "OneDrive resolver HTTP status: $http_status" >&2
+
+            if [[ ! "$http_status" =~ ^2[0-9][0-9]$ ]]; then
+              echo "OneDrive resolver returned HTTP $http_status." >&2
+              return 1
+            fi
+
+            if [[ -z "$effective_url" ]]; then
+              echo "OneDrive resolver returned an empty URL." >&2
+              return 1
+            fi
+
+            if [[ "$effective_url" == https://1drv.ms/* ]]; then
+              echo "OneDrive URL did not resolve beyond 1drv.ms." >&2
+              return 1
+            fi
+
+            echo "OneDrive URL successfully resolved." >&2
+
+            # stdout contains ONLY the resolved URL.
+            printf '%s\n' "$effective_url"
+          }
+
+          # --------------------------------------------------------
+          # Add download=1 to a resolved URL without destroying
+          # existing query parameters.
+          # --------------------------------------------------------
+          make_download_url() {
+            python - "$1" <<'PY'
+          import sys
+          from urllib.parse import (
+              parse_qsl,
+              urlencode,
+              urlparse,
+              urlunparse,
+          )
+
+          url = sys.argv[1]
+          parsed = urlparse(url)
+
+          query = [
+              (key, value)
+              for key, value in parse_qsl(
+                  parsed.query,
+                  keep_blank_values=True,
+              )
+              if key.lower() != "download"
+          ]
+
+          query.append(("download", "1"))
+
+          print(
+              urlunparse(
+                  parsed._replace(query=urlencode(query))
+              )
           )
           PY
           }
 
+          # --------------------------------------------------------
+          # Identify provider and download the requested file.
+          # --------------------------------------------------------
           download_file() {
             local url="$1"
             local output="$2"
+            local temporary_output="${output}.part"
             local source_type
             local file_id
-            local share_api_url
-            local resolved_share_api_url
-            local api_candidate
-            local last_api_candidate
-            local downloaded
+            local resolved_url
             local download_url
             local result
-            local temporary_output="${output}.part"
 
             if [[ -z "${url:-}" ]]; then
               echo "::error::A required download URL is empty."
@@ -229,159 +406,115 @@ jobs:
             fi
 
             result="$(python - "$url" <<'PY'
-          import base64
           import re
           import sys
-          from urllib.parse import (
-              parse_qsl,
-              parse_qs,
-              urlencode,
-              urlparse,
-              urlunparse,
-          )
+          from urllib.parse import parse_qs, urlparse
 
           url = sys.argv[1].strip()
           parsed = urlparse(url)
+          host = (parsed.hostname or "").lower()
           query = parse_qs(parsed.query)
-          file_id = None
 
-          if parsed.netloc.lower() in (
-              "drive.google.com",
-              "www.drive.google.com",
-          ):
+          # Google Drive
+          if host in ("drive.google.com", "www.drive.google.com"):
               match = re.search(r"/file/d/([^/]+)", parsed.path)
-              if match:
-                  file_id = match.group(1)
-              elif query.get("id"):
+              file_id = match.group(1) if match else None
+
+              if not file_id and query.get("id"):
                   file_id = query["id"][0]
 
-          if not file_id and re.fullmatch(
-              r"[-A-Za-z0-9_]{20,}", url
-          ):
-              file_id = url
+              if file_id:
+                  print(f"google|{file_id}")
+                  raise SystemExit(0)
 
-          if file_id:
-              print(f"google|{file_id}||")
+          # Google Drive ID supplied directly
+          if re.fullmatch(r"[-A-Za-z0-9_]{20,}", url):
+              print(f"google|{url}")
               raise SystemExit(0)
 
-          host = (parsed.hostname or "").lower()
+          # OneDrive / SharePoint
           is_onedrive = (
-              host in ("1drv.ms", "onedrive.live.com")
+              host == "1drv.ms"
+              or host == "onedrive.live.com"
               or host.endswith(".sharepoint.com")
               or host.endswith(".onedrive.com")
           )
 
-          if parsed.scheme != "https" or not is_onedrive:
-              raise SystemExit(
-                  "Unsupported download link. Use a Google Drive file ID "
-                  "or an HTTPS OneDrive sharing link."
-              )
+          if parsed.scheme == "https" and is_onedrive:
+              print("onedrive|")
+              raise SystemExit(0)
 
-          share_id = "u!" + base64.urlsafe_b64encode(
-              url.encode()
-          ).decode().rstrip("=")
-          api_url = (
-              "https://api.onedrive.com/v1.0/shares/"
-              + share_id
-              + "/root/content"
+          raise SystemExit(
+              "Unsupported download link. Use a Google Drive file ID, "
+              "Google Drive file URL, or HTTPS OneDrive sharing URL."
           )
-          download_query = [
-              (key, value)
-              for key, value in parse_qsl(
-                  parsed.query, keep_blank_values=True
-              )
-              if key.lower() != "download"
-          ]
-          download_query.append(("download", "1"))
-          download_url = urlunparse(
-              parsed._replace(query=urlencode(download_query))
-          )
-          print(f"onedrive||{api_url}|{download_url}")
           PY
           )"
 
+            IFS='|' read -r source_type file_id <<< "$result"
+
+            echo ""
             echo "Downloading $(basename "$output")..."
-            IFS='|' read -r \
-              source_type file_id share_api_url download_url <<< "$result"
+            echo "Provider: $source_type"
 
+            rm -f "$temporary_output"
+
+            # Google Drive
             if [[ "$source_type" == "google" ]]; then
-              gdown "$file_id" -O "$output"
-            else
-              if download_candidate "$download_url" "$temporary_output"; then
-                mv "$temporary_output" "$output"
-              elif [[ "$source_type" == "onedrive" ]]; then
-                rm -f "$temporary_output"
-                resolved_share_api_url="$(
-                  python - "$EFFECTIVE_URL" "$share_api_url" <<'PY'
-          import base64
-          import sys
-          from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+              echo "Using Google Drive downloader..."
 
-          url, fallback = sys.argv[1:]
-          parsed = urlparse(url)
-          host = (parsed.hostname or "").lower()
-          is_onedrive = (
-              host in ("1drv.ms", "onedrive.live.com")
-              or host.endswith(".sharepoint.com")
-              or host.endswith(".onedrive.com")
-          )
+              gdown \
+                --fuzzy \
+                "$url" \
+                -O "$output"
 
-          if parsed.scheme != "https" or not is_onedrive:
-              print(fallback)
-              raise SystemExit(0)
+            # OneDrive
+            elif [[ "$source_type" == "onedrive" ]]; then
+              echo "Using OneDrive redirect resolver..."
 
-          query = [
-              (key, value)
-              for key, value in parse_qsl(
-                  parsed.query, keep_blank_values=True
-              )
-              if key.lower() != "download"
-          ]
-          canonical_url = urlunparse(
-              parsed._replace(query=urlencode(query))
-          )
-          share_id = "u!" + base64.urlsafe_b64encode(
-              canonical_url.encode()
-          ).decode().rstrip("=")
-          print(
-              "https://api.onedrive.com/v1.0/shares/"
-              + share_id
-              + "/root/content"
-          )
-          PY
-                )"
-                downloaded="false"
-                last_api_candidate=""
-                for api_candidate in \
-                  "$resolved_share_api_url" "$share_api_url"; do
-                  if [[ "$downloaded" == "true" ]] \
-                    || [[ "$api_candidate" == "$last_api_candidate" ]]; then
-                    continue
-                  fi
-                  last_api_candidate="$api_candidate"
+              resolved_url=""
 
-                  if [[ -s "$temporary_output" ]]; then
-                    rm -f "$temporary_output"
-                  fi
+              if resolved_url="$(resolve_onedrive_url "$url")"; then
+                echo "Trying resolved OneDrive URL..."
 
-                  if download_candidate \
-                    "$api_candidate" "$temporary_output"; then
-                    mv "$temporary_output" "$output"
-                    downloaded="true"
-                    break
-                  fi
-                done
+                if download_candidate "$resolved_url" "$temporary_output"; then
+                  mv "$temporary_output" "$output"
 
-                if [[ "$downloaded" != "true" ]]; then
+                else
                   rm -f "$temporary_output"
-                  echo "::error::OneDrive did not return a file. Set sharing to 'Anyone with the link' and use a direct file sharing link."
+
+                  echo "Direct resolved URL failed. Trying download=1..."
+
+                  download_url="$(make_download_url "$resolved_url")"
+
+                  if download_candidate "$download_url" "$temporary_output"; then
+                    mv "$temporary_output" "$output"
+                  else
+                    rm -f "$temporary_output"
+                    echo "::error::OneDrive resolved URL could not be downloaded."
+                    echo "::error::The link may require authentication or may not provide public file access."
+                    exit 1
+                  fi
+                fi
+
+              else
+                echo "Redirect resolution failed. Trying original sharing URL as fallback..."
+
+                download_url="$(make_download_url "$url")"
+
+                if download_candidate "$download_url" "$temporary_output"; then
+                  mv "$temporary_output" "$output"
+                else
+                  rm -f "$temporary_output"
+                  echo "::error::OneDrive could not resolve or download this sharing link."
+                  echo "::error::Check that the link is a file link and sharing is set to Anyone with the link."
                   exit 1
                 fi
-              else
-                rm -f "$temporary_output"
-                echo "::error::The URL did not return a downloadable file."
-                exit 1
               fi
+
+            else
+              echo "::error::Unknown download provider: $source_type"
+              exit 1
             fi
 
             if [[ ! -s "$output" ]]; then
@@ -389,9 +522,14 @@ jobs:
               exit 1
             fi
 
+            echo "=== Download completed ==="
+            ls -lh "$output"
             file "$output"
           }
 
+          # --------------------------------------------------------
+          # Download required files
+          # --------------------------------------------------------
           download_file "$GAME_URL" "$WORK/game.download"
           download_file "$KEYS_URL" "$WORK/prod.keys"
 
@@ -409,6 +547,9 @@ jobs:
 
           chmod 600 "$WORK/prod.keys"
 
+          echo ""
+          echo "=== Download summary ==="
+          ls -lh "$WORK"
           echo "Disk space after download:"
           df -h "$RUNNER_TEMP"
 
@@ -439,8 +580,6 @@ jobs:
           )
 
           def detect_kind(path):
-              # NSP/NSZ: PFS0 at offset 0.
-              # XCI/XCZ: 0x100-byte signature, then "HEAD" at offset 0x100.
               with path.open("rb") as f:
                   head = f.read(4)
                   f.seek(0x100)
@@ -549,15 +688,17 @@ jobs:
                       with source.open("rb") as f:
                           head = f.read(512)
                       size = source.stat().st_size
-                      looks_html = head.lstrip().lower().startswith((b"<!doctype", b"<html", b"<head"))
+                      looks_html = head.lstrip().lower().startswith(
+                          (b"<!doctype", b"<html", b"<head")
+                      )
                       raise SystemExit(
                           f"{label} is not a recognized archive "
                           "(RAR/ZIP/7z) or direct NSP/XCI package "
                           f"({size:,} bytes, first bytes {head[:16].hex()}). "
-                          + ("It is an HTML page: the share link returned a web page, not the file "
-                             "(Google Drive: quota exceeded or not shared as 'Anyone with the link'; "
-                             "OneDrive: use a direct file sharing link). "
-                             if looks_html else "")
+                          + (
+                              "It is an HTML page: the share link returned a web page, not the file. "
+                              if looks_html else ""
+                          )
                           + "Direct downloads must be NSP or XCI files."
                       )
 
@@ -619,13 +760,10 @@ jobs:
           keys_path = Path(sys.argv[2])
           extensions = {".nsp", ".xci", ".nsz", ".xcz"}
 
-
           def log(message):
               print(message, file=sys.stderr)
 
-
           def parse_fs(f, base, magic, entry_size):
-              """Parse a PFS0 (entry 0x18) or HFS0 (entry 0x40) table."""
               f.seek(base)
               header = f.read(16)
 
@@ -663,7 +801,6 @@ jobs:
 
               return files
 
-
           def package_files(f):
               f.seek(0)
               if f.read(4) == b"PFS0":
@@ -685,16 +822,13 @@ jobs:
 
               return []
 
-
           def add_title(candidates, title_id):
               low = title_id & 0xFFF
 
               if low == 0:
                   candidates.add(f"{title_id:016X}")
               elif low == 0x800:
-                  # Update title ID -> base game title ID
                   candidates.add(f"{title_id & ~0xFFF:016X}")
-
 
           def load_header_key():
               try:
@@ -712,7 +846,6 @@ jobs:
                           return None
 
               return None
-
 
           def nca_program_id(f, offset, header_key, cipher_cls):
               algorithms, modes = cipher_cls
@@ -740,7 +873,6 @@ jobs:
               program_id = struct.unpack_from("<Q", plain, 0x210)[0]
               return content_type, program_id
 
-
           def cipher_cls_factory(algorithms, modes, key, tweak):
               from cryptography.hazmat.primitives.ciphers import Cipher
 
@@ -748,14 +880,12 @@ jobs:
                   algorithms.AES(key), modes.XTS(tweak)
               ).decryptor()
 
-
           candidates = set()
           packages = [
               p for p in sorted(root.iterdir())
               if p.is_file() and p.suffix.lower() in extensions
           ]
 
-          # Pass 1: ticket names and [TitleID] in file names
           for path in packages:
               try:
                   with path.open("rb") as f:
@@ -777,7 +907,6 @@ jobs:
               if match:
                   add_title(candidates, int(match.group(1), 16))
 
-          # Pass 2: decrypt NCA headers (needed for ticketless XCI dumps)
           if not candidates:
               header_key = load_header_key()
 
@@ -803,7 +932,6 @@ jobs:
                                       (algorithms, modes),
                                   )
 
-                                  # content type 0 = Program NCA
                                   if info and info[0] == 0:
                                       add_title(candidates, info[1])
                       except (OSError, struct.error, ValueError) as exc:
@@ -919,18 +1047,18 @@ jobs:
             echo "::warning::This nxnative version has no option to keep the RomFS out of the IPA; the IPA will contain the game files."
           fi
 
-          # The profile's switchable ExeFS code mods (dm/games/<id>/mods, --exefs-mods: Ultrawide for ACNH), and for Animal Crossing with acnh_60fps
-          # tmouh/acnh-60fps v1.4.6 (CC BY-NC 4.0, fetched here, not stored in the repository) as one more switchable code mod (--acnh-speedfix-mod):
-          # the launcher then offers 60 fps (SpeedFix) and Ultrawide, each on or off
+          # The profile's switchable ExeFS code mods.
           if [[ -n "$DM_GAME" && -d "$GITHUB_WORKSPACE/dm/games/$DM_GAME/mods" ]]; then
             EXTRA_ARGS+=(--exefs-mods "$GITHUB_WORKSPACE/dm/games/$DM_GAME/mods")
             echo "Using: --exefs-mods dm/games/$DM_GAME/mods"
           fi
+
           if [[ "$DM_GAME" == "01006F8002326000" && "${{ inputs.acnh_60fps }}" == "true" ]]; then
             git clone --quiet --depth 1 --branch v1.4.6 https://github.com/tmouh/acnh-60fps "$RUNNER_TEMP/acnh-60fps"
             EXTRA_ARGS+=(--acnh-speedfix-mod "$RUNNER_TEMP/acnh-60fps")
             echo "Using: --acnh-speedfix-mod (60 fps as a launcher switch)"
           fi
+
           BUILD_BUDGET="${BUILD_BUDGET_SECONDS:-16200}"
           set +e
           python scripts/build_ipa_from_nsp.py \
@@ -947,13 +1075,17 @@ jobs:
               echo "Build budget of ${BUILD_BUDGET}s reached; stopping the build to save the shader cache."
               TIMED_OUT=1
               kill -TERM "$BUILD_PID" 2>/dev/null
-              for _ in $(seq 1 30); do kill -0 "$BUILD_PID" 2>/dev/null || break; sleep 1; done
+              for _ in $(seq 1 30); do
+                kill -0 "$BUILD_PID" 2>/dev/null || break
+                sleep 1
+              done
               kill -KILL "$BUILD_PID" 2>/dev/null
               break
             fi
             sleep 10
             ELAPSED=$((ELAPSED + 10))
           done
+
           wait "$BUILD_PID"
           BUILD_RC=$?
           set -e
