@@ -36,6 +36,7 @@
 #include <stdatomic.h>
 #import "DmLayout.h"
 #import "DmGameMenu.h"
+#import "DmIslandPad.h"   // nxnative-auto: pad
 
 enum { B_A = 0, B_B, B_X, B_Y, B_LS, B_RS, B_L, B_R, B_ZL, B_ZR, B_PLUS, B_MINUS, B_LEFT, B_UP, B_RIGHT, B_DOWN, B_N };
 enum { C_NONE = 0, C_STICK, C_DPAD, C_FACE, C_BTN, C_GAME };   // which control a touch holds; C_GAME: none, the touch goes to the game's touch screen (finger slot << 8)
@@ -50,7 +51,8 @@ static void publish(void) {   // touch gamepad, physical keyboard and shake; the
     pthread_mutex_lock(&g_mu);
     int32_t klx = (g_kbd_d - g_kbd_a) * DM_STICK_MAX, kly = (g_kbd_w - g_kbd_s) * DM_STICK_MAX;
     int32_t krx = (g_kbd_rr - g_kbd_rl) * DM_STICK_MAX, kry = (g_kbd_ru - g_kbd_rd) * DM_STICK_MAX;
-    dm_input_set(g_touch_btn | g_shake_btn | g_kbd_btn,
+    uint64_t ib = 0; int32_t ia[4] = {0}; dm_island_state(&ib, ia); klx = axis_pick(klx, ia[0]); kly = axis_pick(kly, ia[1]); krx = axis_pick(krx, ia[2]); kry = axis_pick(kry, ia[3]);   // nxnative-auto: pad
+    dm_input_set(g_touch_btn | g_shake_btn | g_kbd_btn | ib,   // nxnative-auto: pad (| ib)
                  axis_pick(g_touch_lx, klx), axis_pick(g_touch_ly, kly),
                  axis_pick(g_touch_rx, krx), axis_pick(g_touch_ry, kry));
     pthread_mutex_unlock(&g_mu);
@@ -1419,8 +1421,9 @@ static void s2pad_detach(s2_pad *d) {   // d is already off the transport's list
 }
 static const dm_switch2_front g_s2front = {s2pad_attach, s2pad_detach, s2pad_read, s2pad_player, s2pad_blocked, &g_padmap};
 
-UIView *dm_gamepad_view(CGRect frame) { DmGamepad *v = [[DmGamepad alloc] initWithFrame:frame]; g_view = v; return v; }
-void dm_gamepad_arrange(UIView *view, DmLayout layout) { [(DmGamepad *)view arrange:layout]; }
+UIView *dm_gamepad_view(CGRect frame) { DmGamepad *v = [[DmGamepad alloc] initWithFrame:frame]; g_view = v; dm_island_attach(v); return v; }   // nxnative-auto: pad (dm_island_attach)
+void dm_gamepad_arrange(UIView *view, DmLayout layout) { [(DmGamepad *)view arrange:layout]; dm_island_arrange(view, layout); }   // nxnative-auto: pad (dm_island_arrange)
+void dm_gamepad_publish(void) { publish(); }   // nxnative-auto: pad
 void dm_gamepad_opmode_changed(void) { [g_view opmodeChanged]; }
 void dm_gamepad_touch_feedback(bool on) { [g_view setTouchFeedback:on]; }
 bool dm_pad_tap(void) { return g_view && [g_view tapMode]; }
@@ -1445,10 +1448,12 @@ void dm_gamepad_active(void) {   // On become active: motion_apple.h, Switch 2 t
     });
 }
 void dm_gamepad_inactive(void) {   // On resign active: pause Switch 2 input until become active, and release everything held
+    dm_island_reset();   // nxnative-auto: pad
     dispatch_async(dispatch_get_main_queue(), ^{ g_s2_off = 1; g_s2_cap_held = 0; dm_switch2_active(0); [g_view reset]; pads_release(); });
     pthread_mutex_lock(&g_mu); kbd_clear_locked(); g_shake_btn = 0; pthread_mutex_unlock(&g_mu); publish();
 }
 void dm_gamepad_reset(void) {   // Release everything held (e.g. an in-app alert such as front_user_select, which does not resign active)
+    dm_island_reset();   // nxnative-auto: pad
     dispatch_async(dispatch_get_main_queue(), ^{ [g_view reset]; pads_release(); });
     pthread_mutex_lock(&g_mu); kbd_clear_locked(); g_shake_btn = 0; pthread_mutex_unlock(&g_mu); publish();
 }

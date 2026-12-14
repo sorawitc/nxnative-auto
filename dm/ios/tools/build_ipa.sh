@@ -151,6 +151,7 @@ echo "OTHER_LDFLAGS = \$(inherited) \$(DM_FRAMEWORKS) $F" >> Gen/dm.xcconfig
 program_tables() {
 cp "$PATCHED"/*.fixups.tsv "$PATCHED"/*.gates.tsv "$PATCHED"/*.cuts.tsv "$PATCHED"/*.obs.tsv $TD/ || die "copy rewriter tables"
 for f in "$PATCHED"/*.exefs.tsv; do [ -f "$f" ] && cp "$f" $TD/; done   # ExeFS code patches baked into the modules (patch_nso.py), present only when mods were baked in
+if [ -f "$GD/pad_theme.txt" ]; then cp "$GD/pad_theme.txt" $TD/ || die "copy pad_theme.txt"; fi   # nxnative-auto: the island touch gamepad (DmIslandPad.m)
 if [ -f "$PATCHED/nro.tsv" ]; then cp "$PATCHED/nro.tsv" $TD/ || die "copy the NRO table"; fi   # the NRO modules the game loads with nn::ro (hle_ro.c), embedded by gen_embed.py
 if [ -f "$PATCHED/code_mods.tsv" ]; then cp "$PATCHED/code_mods.tsv" $TD/ || die "copy the code mods table"   # switchable code mods (loader.c code_mods) and their romfs
   if [ -d "$PATCHED/code_mods" ]; then cp -R "$PATCHED/code_mods" $TD/ || die "copy the code mods' romfs"; fi; fi
