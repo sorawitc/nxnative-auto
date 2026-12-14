@@ -18,7 +18,7 @@ on:
         type: string
         default: ""
       acnh_60fps:
-        description: "Animal Crossing only: add 60 fps (tmouh/acnh-60fps v1.4.6 SpeedFix) as a launcher switch beside Ultrawide"
+        description: "Animal Crossing only: add SpeedFix 45 and 60 fps (tmouh/acnh-60fps v1.4.6) as a launcher choice beside Ultrawide"
         required: false
         type: boolean
         default: false
@@ -1175,7 +1175,7 @@ jobs:
           if [[ "$DM_GAME" == "01006F8002326000" && "${{ inputs.acnh_60fps }}" == "true" ]]; then
             git clone --quiet --depth 1 --branch v1.4.6 https://github.com/tmouh/acnh-60fps "$RUNNER_TEMP/acnh-60fps"
             EXTRA_ARGS+=(--acnh-speedfix-mod "$RUNNER_TEMP/acnh-60fps")
-            echo "Using: --acnh-speedfix-mod (60 fps as a launcher switch)"
+            echo "Using: --acnh-speedfix-mod (SpeedFix 45 / 60 fps as a launcher choice)"
           fi
 
           BUILD_BUDGET="${BUILD_BUDGET_SECONDS:-16200}"

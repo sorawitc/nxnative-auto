@@ -2297,7 +2297,7 @@ def rewrite(py, repo, exe_dir, out, env, logs, g, provisional=False, *, romfs=No
     if sf60:
         import acnh60_mod
         try: emods.append(str(acnh60_mod.make(Path(sf60), exe_dir.parent, out.with_name(out.name + '.acnh60'))))
-        except (OSError, ValueError) as e: raise BuildError(f'Animal Crossing 60 fps code mod: {e}') from None
+        except (OSError, ValueError) as e: raise BuildError(f'Animal Crossing SpeedFix code mods: {e}') from None
     efp, cplan, vmod = '', None, {}   # vmod: copy name -> the module it is a copy of
     if emods:
         import exefs_mods
@@ -2378,11 +2378,11 @@ def rewrite(py, repo, exe_dir, out, env, logs, g, provisional=False, *, romfs=No
         rmtree(outdir(v))
     if cplan: exefs_mods.write_table(cplan, tmp)   # code_mods.tsv and the switchable mods' romfs (build_ipa.sh puts them in the app)
     if sf60 and cplan:   # as prepare_acnh_60.py checks its variant: the rewriter left every SpeedFix record in each copy that has it
-        x = next((x for x in cplan.mods if x.name == acnh60_mod.NAME), None)
-        for v, m in vmod.items():
-            if x and x.letter and x.letter in v[len(m):]:
-                try: acnh60_mod.verify(tmp / f'{v}.patched.bin', Path(emods[-1]))
-                except ValueError as e: PROG.end(ok=False); raise BuildError(f'Animal Crossing 60 fps code mod, {v}: {e}') from None
+        for x in (x for x in cplan.mods if x.name in acnh60_mod.NAMES and x.letter):   # each SpeedFix rate (45, 60) in every copy that has it
+            for v, m in vmod.items():
+                if x.letter in v[len(m):]:
+                    try: acnh60_mod.verify(tmp / f'{v}.patched.bin', Path(emods[-1]), x.name)
+                    except ValueError as e: PROG.end(ok=False); raise BuildError(f'Animal Crossing SpeedFix code mod, {v}: {e}') from None
     missing = missing_rewrite_outputs(tmp, names, manifest.is_file())
     if missing:
         PROG.end(ok=False)

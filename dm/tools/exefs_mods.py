@@ -289,6 +289,7 @@ def plan(mods_dirs, modules, out):
         if on: lines += apply(modules[m], on, out / m); base[m] = out / m
         for k in range(1, 2 ** len(sw)):
             pick = [x for i, x in enumerate(sw) if k >> i & 1]
+            if len({x.toggle[0] for x in pick}) < len(pick): continue   # two mods of one setting (VAR=45 and VAR=60) are never on together: no copy for both
             letters = ''.join(x.letter for x in pick)
             lines += apply(modules[m], on + [e for x in pick for e in x.entries[m]], out / f'{m}{letters}')
             variants.append((m, letters, out / f'{m}{letters}'))
