@@ -30,6 +30,7 @@ void mtl_sparse_alias_delta(int delta);   // active sparse virtual pools with ma
 void dm_gfx_addr_note(uint64_t a, char *note, size_t n);   // what the graphics layer knows of an address (the crash dump, red lines)
 // memory pool Finalize: evict the textures built on this pool (pool object address) from the storage-sharing table
 void mtl_alias_drop_pool(const void *pool);
+void mtl_alias_drop_range(const void *pool, const void *base, uint64_t off, uint64_t size);
 // physical memory pool Finalize: the shared placement sparse tiles of its memory go back once no texture maps them (sp_release)
 void mtl_sp_phys_gone(const void *mem, uint64_t size);
 // Explicit length sentinel for lookups whose extent is not known on the CPU (indirect index buffers, address-bound storage buffers).
@@ -57,6 +58,17 @@ void mtl_b2tq_seal(mtl_b2tq *t);
 void mtl_b2tq_set(mtl_b2tq *t, const uint8_t *cmd_base);
 void mtl_b2tq_release(mtl_b2tq *t, uint64_t fence);
 
+// Submit-time compute storage-buffer snapshots (DM_NVN_SB_SNAP): CPU-written read-only compute storage ranges copied once at submit into pooled GPU buffers.
+int mtl_sb_snap_on(void);
+uint32_t mtl_cs_ro_mask(uint64_t serial);
+void mtl_cs_sb_masks(uint64_t serial, uint32_t *ro, uint32_t *wr);
+typedef struct mtl_sbq mtl_sbq;
+mtl_sbq *mtl_sbq_begin(void);
+void mtl_sbq_take(mtl_sbq *t, uint64_t addr, uint64_t size);
+void mtl_sbq_seal(mtl_sbq *t);
+void mtl_sbq_set(mtl_sbq *t);
+void mtl_sbq_release(mtl_sbq *t, uint64_t fence);
+
 typedef struct {
     uint32_t pso, cps, shaders, dss;
     uint32_t view_nonnull, view_slots, live_tex, sview_nonnull;
@@ -77,6 +89,7 @@ void mtl_dlss_forget(uint64_t serial);                 // nvnDlssNetworkFinalize
 void mtl_sub_copy(uint64_t src, uint64_t dst, uint64_t n);               // Buffer copy in GPU ordering
 void mtl_sub_event(volatile uint32_t *val, uint32_t mode, uint32_t v);   // Write the event value after completion (0 write / 1 add)
 void mtl_sub_counter(uint64_t addr, uint32_t type);                       // Write the counter record after completion
+void mtl_sub_report_value(uint64_t addr, uint32_t v);                     // Write a 16-byte NVNcounterData { (uint64_t)v, timestamp } after completion
 uint64_t mtl_sub_commit(void);
 
 uint64_t mtl_completed_fence(void);                 // Completed physical submissions, including CPU-visible post effects

@@ -287,7 +287,7 @@ static void base_level_case(id<MTLLibrary> lib, int first, int sampled, int inde
     printf("feedback base level, shape %d, view base %d, sampled %d: %s\n", shape, first, sampled, before == failed ? "PASS" : "FAIL");
     S.tex[1][0] = 0; mtl_tex_release(&source); mtl_tex_release(&output);
 }
-// The rule without a listed shader: copy once, reuse until a barrier, end the pass when an earlier draw of it read the attachment directly.
+// The rule without a listed shader: copy once, reuse within an open pass (or across unwritten passes) until a barrier or a closed writing pass, end the pass when an earlier draw of it read the attachment directly.
 static void reuse_case(NvProg *pr) {
     int before = failed, tid = 650; NvShader *fs = pr->sh[1]; fs->rf.b[0].reg = 0;
     tex_t source; target(&source, 99790);
@@ -302,10 +302,10 @@ static void reuse_case(NvProg *pr) {
     fb_prepare(pr);
     CHECK(g_fb_n == 1 && !g_enc && g_fb_count == copies + 1, "a writing draw takes a snapshot");
     id<MTLTexture> first = g_fb_use[0];
-    clear(MTLClearColorMake(0, 1, 0, 1));
+    CHECK(rp_begin() != nil, "production render pass opens");
     fb_prepare(pr);
     CHECK(g_fb_n == 1 && g_enc && g_fb_count == copies + 1 && g_fb_use[0] == first, "the next writing draw reuses the snapshot without ending the pass");
-    S.chmask.mask = 0; rp_end(); clear(MTLClearColorMake(0, 1, 0, 1));
+    S.chmask.mask = 0; rp_end(); CHECK(rp_begin() != nil, "production render pass opens");
     fb_prepare(pr);
     CHECK(g_fb_n == 0 && g_enc, "a reading draw first in a pass reads directly");
     S.chmask.mask = 0xffffffffu;
@@ -335,6 +335,55 @@ static void reuse_case(NvProg *pr) {
     CHECK(!mtl_last_commit_error(), "GPU submission has no error");
     printf("feedback reuse: %s\n", before == failed ? "PASS" : "FAIL");
     mtl_tex_release(&source);
+}
+// A closed pass that wrote a color attachment (or a direct color clear) invalidates any cached color snapshot of that target even without an explicit barrier (Mario Tennis Fever #4058).
+static void pass_write_invalidation_case(NvProg *pr, id<MTLRenderPipelineState> pipeline) {
+    int before = failed, tid = 652; NvShader *fs = pr->sh[1]; fs->rf.b[0].reg = 0;
+    NSError *e = nil;
+    id<MTLLibrary> gl = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
+        "vertex float4 v(uint i[[vertex_id]]) { return float4(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0, 0, 1); }\n"
+        "fragment float4 f() { return float4(0, 1, 0, 1); }\n" options:nil error:&e];
+    MTLRenderPipelineDescriptor *gd = [MTLRenderPipelineDescriptor new];
+    gd.vertexFunction = [gl newFunctionWithName:@"v"]; gd.fragmentFunction = [gl newFunctionWithName:@"f"]; gd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    id<MTLRenderPipelineState> green = gl ? [g_dev newRenderPipelineStateWithDescriptor:gd error:&e] : nil;
+    CHECK(green != nil, "green fill pipeline compiles"); if (!green) return;
+    tex_t source, output; target(&source, 99793); id<MTLTexture> destination = target(&output, 99794);
+    mtl_reg_tex(tid, &source, NULL);
+    id<MTLBuffer> result = [g_dev newBufferWithLength:2048 options:MTLResourceStorageModeShared]; res_add(result);
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); g_fb_bar++;
+    R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &source; S.tex[1][0] = tid; S.chmask.mask = 0xffffffffu;
+    // Pass 0: seed source with red.
+    clear(MTLClearColorMake(1, 0, 0, 1)); rp_end();
+    uint64_t copies = g_fb_count;
+    // Pass 1: writing feedback pass takes snapshot #1 (red), writes green into source, reuses snapshot #1 for draw 2, then ends with NO barrier.
+    fb_prepare(pr);
+    CHECK(g_fb_n == 1 && !g_enc && g_fb_count == copies + 1, "Pass 1 draw 1 takes a snapshot of pre-pass red");
+    id<MTLTexture> first = g_fb_use[0];
+    CHECK(rp_begin() != nil, "Pass 1 opens");
+    udc_note_draw(pr, 1);
+    enc_r_pso(g_enc, green); enc_r_viewport(g_enc, (MTLViewport){0, 0, 4, 4, 0, 1});
+    enc_r_draw(g_enc, MTLPrimitiveTypeTriangle, 0, 3);
+    fb_prepare(pr);
+    CHECK(g_fb_n == 1 && g_enc && g_fb_count == copies + 1 && g_fb_use[0] == first, "Pass 1 draw 2 reuses snapshot #1 while Pass 1 is open");
+    rp_end();
+    // Pass 2 (NO g_fb_bar++): must take a fresh snapshot #2 of post-Pass-1 green, not reuse stale red.
+    fb_prepare(pr);
+    CHECK(g_fb_n == 1 && !g_enc && g_fb_count == copies + 2, "Pass 2 after a closed writing pass takes a fresh snapshot without a barrier");
+    R.rt.color[0] = &output;
+    sample(fs, pipeline); readback(destination, result, 0);
+    // Direct color clear (clear_tex) with NO barrier must also invalidate snapshot #2 so the next pass reads blue.
+    R.rt.color[0] = &source;
+    p_clear_tex ct = {.tex = &source, .r = {0, 0, 0, 4, 4, 1}, .mask = 0xf, .c.f = {0, 0, 1, 1}};
+    clear_tex(&ct);
+    fb_prepare(pr);
+    CHECK(g_fb_n == 1 && !g_enc && g_fb_count == copies + 3, "direct color clear_tex invalidates cached snapshot without a barrier");
+    R.rt.color[0] = &output;
+    sample(fs, pipeline); readback(destination, result, 1024);
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "pass-write invalidation submission completed without error");
+    pixels(result, 0, (const uint8_t[]){0, 255, 0, 255}, "Pass 2 snapshot reads Pass 1's green output instead of stale red");
+    pixels(result, 1024, (const uint8_t[]){0, 0, 255, 255}, "post-clear_tex snapshot reads blue instead of stale green");
+    printf("feedback pass-write invalidation: %s\n", before == failed ? "PASS" : "FAIL");
+    S.tex[1][0] = 0; mtl_tex_release(&source); mtl_tex_release(&output);
 }
 static id<MTLLibrary> lib_file(NSString *path) {
     NSError *e = nil; NSString *src = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:&e];
@@ -380,11 +429,12 @@ static void tile_case(const char *dir) {
     R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &source; S.tex[1][0] = tid; S.chmask.mask = 0xffffffffu;
     S.has_vp = 1; S.vp[0][0] = 0; S.vp[0][1] = 0; S.vp[0][2] = 4; S.vp[0][3] = 4;
     uint64_t copies = g_fb_count, waits = g_fb_tile_wait, tiles = g_fb_tile_draws;
+    int tp0 = g_fb_tp_n;
     clear(MTLClearColorMake(1, 0, 0, 1));
     fb_prepare(pr);
     CHECK(g_fb_n == 1 && !g_enc && g_fb_count == copies + 1 && g_fb_tile_wait == waits + 1 && g_fb_tseq != g_draw_seq, "while its pipeline builds, the draw takes a snapshot");
-    for (int i = 0; i < 1000; i++) { os_unfair_lock_lock(&g_fb_tp_lock); int done = g_fb_tp_n && g_fb_tp[0].done; os_unfair_lock_unlock(&g_fb_tp_lock); if (done) break; usleep(10000); }
-    CHECK(g_fb_tp_n == 1 && g_fb_tp[0].done && g_fb_tp[0].ps, "the tile-reading pipeline is built in the background");
+    for (int i = 0; i < 1000; i++) { os_unfair_lock_lock(&g_fb_tp_lock); int done = g_fb_tp_n > tp0 && g_fb_tp[tp0].done; os_unfair_lock_unlock(&g_fb_tp_lock); if (done) break; usleep(10000); }
+    CHECK(g_fb_tp_n == tp0 + 1 && g_fb_tp[tp0].done && g_fb_tp[tp0].ps, "the tile-reading pipeline is built in the background");
     g_fb_bar++;   // a game barrier: a snapshot would have to be taken again
     clear(MTLClearColorMake(1, 0, 0, 1));
     id first = g_enc;
@@ -401,7 +451,7 @@ static void tile_case(const char *dir) {
     g_pso_lmap = g_fb_tlmap; g_pso_fsfn = g_fb_tfn; g_pso_fz = g_fb_tdesc;
     id<MTLRenderPipelineState> ps = pso_get(pr, nil);
     g_pso_lmap = NULL; g_pso_fsfn = nil; memset(&g_pso_fz, 0, sizeof g_pso_fz);
-    CHECK(ps == g_fb_tp[0].ps, "the draw's pipeline is the one built in the background");
+    CHECK(ps == g_fb_tp[tp0].ps, "the draw's pipeline is the one built in the background");
     if (ps) { enc_r_pso(g_enc, ps); enc_r_scissor(g_enc, (MTLScissorRect){0, 0, 4, 4}); enc_r_args(g_enc, MTLRenderStageFragment, zero.gpuAddress, 0); enc_r_draw(g_enc, MTLPrimitiveTypeTriangle, 0, 3); }
     rp_end();
     enc_b_copy_texture_buffer(blit(), attachment, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(4, 4, 1), result, 0, 256, 1024);
@@ -430,7 +480,7 @@ static void tile_case(const char *dir) {
     g_pso_lmap = g_fb_tlmap; g_pso_fsfn = g_fb_tfn; g_pso_fz = g_fb_tdesc;
     id<MTLRenderPipelineState> eps = pso_get(pr, nil);
     g_pso_lmap = NULL; g_pso_fsfn = nil; memset(&g_pso_fz, 0, sizeof g_pso_fz);
-    CHECK(eps == g_fb_tp[0].ps, "its pipeline is the one built for the open-pass case");
+    CHECK(eps == g_fb_tp[tp0].ps, "its pipeline is the one built for the open-pass case");
     udc_note_draw(pr, 1);   // the draw path's note that this draw writes attachment 0: a pass that loaded it and wrote nothing stores nothing
     if (eps && g_enc) { enc_r_pso(g_enc, eps); enc_r_viewport(g_enc, (MTLViewport){0, 0, 4, 4, 0, 1}); enc_r_scissor(g_enc, (MTLScissorRect){0, 0, 4, 4}); enc_r_args(g_enc, MTLRenderStageFragment, zero.gpuAddress, 0); enc_r_draw(g_enc, MTLPrimitiveTypeTriangle, 0, 3); }
     rp_end();
@@ -1050,6 +1100,33 @@ static void cut_boundary_case(void) {
     }
     uint64_t r0[2], r1[2]; memcpy(r0, rep.contents, 16); memcpy(r1, (uint8_t *)rep.contents + 16, 16);
     CHECK(r0[1] && r1[1] > r0[1], "encode thread: two reports across a segment boundary read two times");
+}
+
+// ReportValue writes a 16-byte NVNcounterData { (uint64_t)value, timestamp } (matching NVN sdk's
+// SET_REPORT_SEMAPHORE_D = 0x0000f002). A pre-work report before the first encoder takes the
+// segment-start boundary, so bracketing GPU work in an uncut submission measures non-zero GPU
+// time, while an empty submission reads zero elapsed time.
+static void report_value_bracket_case(void) {
+    tex_t colour; target(&colour, 99815);
+    id<MTLBuffer> rep = [g_dev newBufferWithLength:64 options:MTLResourceStorageModeShared]; res_add(rep);
+    memset(rep.contents, 0xff, 64);
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+    R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &colour;
+    mtl_sub_report_value((uint64_t)rep.contents, 0);
+    clear(MTLClearColorMake(0.25, 0.5, 0.75, 1)); rp_end();
+    mtl_sub_report_value((uint64_t)rep.contents + 16, 0x10);
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "report_value bracket submission completed");
+    uint64_t r0[2], r1[2]; memcpy(r0, rep.contents, 16); memcpy(r1, (uint8_t *)rep.contents + 16, 16);
+    CHECK(r0[0] == 0 && r1[0] == 0x10, "ReportValue writes zero-extended 64-bit value (clearing upper 32 bits)");
+    CHECK(r0[1] && r1[1] > r0[1], "ReportValue before and after GPU work in one uncut submission reads start and end timestamps");
+
+    memset(rep.contents, 0xff, 64);
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+    mtl_sub_report_value((uint64_t)rep.contents, 1);
+    mtl_sub_report_value((uint64_t)rep.contents + 16, 2);
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "empty report_value submission completed");
+    memcpy(r0, rep.contents, 16); memcpy(r1, (uint8_t *)rep.contents + 16, 16);
+    CHECK(r0[0] == 1 && r1[0] == 2 && r0[1] && r1[1] == r0[1], "ReportValue pair with no GPU work in between reads equal timestamps");
 }
 
 // With Metal encoding on its own thread, submissions that reach it while the GPU still runs an earlier command buffer are held and go to the queue in one commit call (nvn_rec.h,
@@ -1808,6 +1885,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     const int slots[] = {0, 128, 255};
     for (int i = 0; i < 3; i++) slot_case(pr, pipeline, slots[i], i);
     reuse_case(pr);
+    pass_write_invalidation_case(pr, pipeline);
     depth_snap_case(pr);
     depth_readonly_reuse_case(pr);
     depth_rect_case(pr);
@@ -1838,6 +1916,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     reuse_tables_case();
     pool_depth_snapshot_case();
     cut_boundary_case();
+    report_value_bracket_case();
     merge_case();
     pass_split_queued_case();
     printf("feedback snapshot: %d checks, %d failed\n", checks, failed);

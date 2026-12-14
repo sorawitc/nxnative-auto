@@ -136,6 +136,7 @@ def sources(roots):
             paired = paired_sources(d, fs)
             for fn in sorted(fs):
                 p = os.path.join(d, fn)
+                rel = os.path.relpath(p, r).replace(os.sep, '/')
                 low = fn.lower()
                 if low.endswith('.mvgl'):
                     try: a = mvgl.Archive(p)
@@ -143,17 +144,17 @@ def sources(roots):
                     for nm in sorted(a.files):
                         if not nm.endswith('.shad'): continue
                         st = 'vert' if nm.endswith('_vp.shad') else 'frag' if nm.endswith('_fp.shad') else None
-                        yield text_of(a.read(nm)), st, f'/{os.path.relpath(p, r)}:{nm}'
+                        yield text_of(a.read(nm)), st, f'/{rel}:{nm}'
                 elif low == 'game.win':
-                    for source, stage, i in gamemaker_sources(p): yield source, stage, f'/{os.path.relpath(p, r)}:SHDR#{i}'
+                    for source, stage, i in gamemaker_sources(p): yield source, stage, f'/{rel}:SHDR#{i}'
                 elif low.endswith(('.vert', '.frag', '.glsl')):
                     with open(p, 'rb') as f: source = text_of(f.read())
                     ext = low.rsplit('.', 1)[1]
                     if ext == 'glsl' and not is_standalone_glsl(source): continue
-                    yield source, None if ext == 'glsl' else ext, '/' + os.path.relpath(p, r)
+                    yield source, None if ext == 'glsl' else ext, '/' + rel
                 elif fn in paired:
                     source, stage = paired[fn]
-                    yield source, stage, '/' + os.path.relpath(p, r)
+                    yield source, stage, '/' + rel
 
 # NVIDIA's GLSL compiler accepts more than the GLSL ES 3.20 specification, and glslang does not; these fix-ups run on the preprocessed text (glslang -E, so macros are expanded):
 #   · the GLSL ES 1.0 texture functions (89 of Digimon's fragment shaders call textureCube; with -V glslang reads textureCube as Vulkan's texture type, so a macro cannot rename it);
@@ -172,6 +173,15 @@ def sources(roots):
 OLD_TEX = [(r'\btexture2DLod\s*\(', 'textureLod('), (r'\btextureCubeLod\s*\(', 'textureLod('), (r'\btexture3DLod\s*\(', 'textureLod('),
            (r'\btexture2DProj\s*\(', 'textureProj('), (r'\btexture3DProj\s*\(', 'textureProj('),
            (r'\btexture2D\s*\(', 'texture('), (r'\btexture3D\s*\(', 'texture('), (r'\btextureCube\s*\(', 'texture(')]
+OLD_SHADOW = {'shadow2D': 'texture', 'shadow2DProj': 'textureProj', 'shadow2DLod': 'textureLod', 'shadow2DProjLod': 'textureProjLod'}
+OLD_SHADOW_RE = re.compile(r'\b(' + '|'.join(OLD_SHADOW) + r')\s*\(')
+
+def lower_shadow_tex(t):
+    """Rewrite GLSL 1.10/1.20 shadow2D* calls (returning vec4(r, r, r, 1.0)) to texture* calls wrapped in vec4."""
+    while m := OLD_SHADOW_RE.search(t):
+        args, end = call_args(t, m.end() - 1)
+        t = t[:m.start()] + f'vec4(vec3({OLD_SHADOW[m.group(1)]}({", ".join(args)})), 1.0)' + t[end:]
+    return t
 
 def call_args(t, i):
     """the arguments of the call whose '(' is at t[i], and the index after its ')'"""
@@ -281,6 +291,7 @@ def rename_user_functions(t, names):
 def fixups(t, stage, renamed=None, desktop_legacy=False):
     if renamed is None: renamed = {}
     t = empty_declarations(t)
+    t = lower_shadow_tex(t)
     for a, b in OLD_TEX: t = re.sub(a, b, t)
     t = rename_user_functions(t, METAL_CLASH + (NEWER_BUILTINS if desktop_legacy else ()))
     t = re.sub(BUILTIN_DECL, '', t, flags=re.M)
@@ -476,13 +487,18 @@ def uni_members(refl, ms, prefix, base, f, bools, active):
         name = prefix + mb['name']
         if len(arr) > 1: return f'uniform {name}: arrays of arrays'
         if 'members' in refl['types'].get(mb['type'], {}):
-            if arr: return f'uniform {name}: an array of structs is not implemented'
-            e = uni_members(refl, refl['types'][mb['type']]['members'], name + '.', base + mb['offset'], f, bools, active)
-            if e: return e
+            # GL exposes a separate location for each leaf, e.g. lights[1].color.
+            for i in range(arr[0] if arr else 1):
+                part = f'{name}[{i}]' if arr else name
+                offset = base + mb['offset'] + (i * mb['array_stride'] if arr else 0)
+                e = uni_members(refl, refl['types'][mb['type']]['members'], part + '.', offset, f, bools, active)
+                if e: return e
             continue
-        if name not in active: continue
+        # glslang reports lights.color once with topLevelArrayStride, without the index.
+        reflected = re.sub(r'\[\d+\]', '', name)
+        if name not in active and reflected not in active: continue
         ty = glsl_type(mb['type'], refl)
-        if ty == 'uint' and (mb['name'] in bools or name in bools): ty = 'bool'
+        if ty == 'uint' and (mb['name'] in bools or name in bools or reflected in bools): ty = 'bool'
         if ty not in VEC_TYPES: return f'uniform {name}: type {ty} (structs are not implemented)'
         f.append(f'u:{name}={base + mb["offset"]}:{ty}:{arr[0] if arr else 0}:{mb.get("array_stride", 0)}')
 
@@ -516,12 +532,20 @@ def promote_legacy(t, stage, renamed=None, desktop=False):
     if renamed is None: renamed = {}
     t = re.sub(r'\battribute\b', 'in', t)
     t = re.sub(r'\bvarying\b', 'out' if stage == 'vert' else 'in', t)
-    if stage == 'frag' and 'gl_FragColor' in t:
-        t = 'out vec4 gm_FragColor;\n' + t.replace('gl_FragColor', 'gm_FragColor')
     t = rename_identifier(t, 'sample', 'gm_sample', renamed)   # `sample` became a reserved word after ES 1.00 (GameMaker's sprite shaders use it as a variable)
     # `texture` became a built-in function after ES 1.00, and a name declared `texture` redefines it (Fate/hollow ataraxia REMASTERED: `uniform sampler2D texture;`); a call stays
     t = rename_identifier(t, 'texture', 'dm_texture', renamed, keep_calls=True)
     return ('#version 450 core\n' if desktop else '#version 310 es\n') + t
+
+def lower_legacy_frag_color(t):
+    """Lower legacy gl_FragColor after preprocessing so macros like `#define gl_FragColor (o_av4OutColor[0])` expand first."""
+    t, n = re.subn(r'\bgl_FragColor\b', 'gm_FragColor', t)
+    if not n: return t
+    lines = t.splitlines()
+    at = 1
+    while at < len(lines) and (not lines[at].strip() or lines[at].lstrip().startswith(('#extension', '#line'))):
+        at += 1
+    return '\n'.join((*lines[:at], 'out vec4 gm_FragColor;', *lines[at:])) + ('\n' if t.endswith('\n') else '')
 
 def strip_legacy_precision(t, desktop=False):
     """Strip legacy precision statements and qualifiers after preprocessing (comments gone, macros expanded), then set ES 3.10 defaults."""
@@ -653,14 +677,29 @@ def argument_names(spv):
     instanced = {f'_{pointers[variables[v][0]]}' for v in renamed if variables[v][1] == 2 and names.get(v)}
     return textures, buffers, instanced
 
+def scalar_bool_mix(t):
+    """NVIDIA accepts a scalar bool selecting two vectors. ES reserves mix, so overload
+    a fresh name and forward standard floating-point calls to the built-in."""
+    fn = 'dm_mix'
+    while fn in t: fn += '_'
+    helpers = []
+    for ty in ('float', 'vec2', 'vec3', 'vec4'):
+        args = f'highp {ty} a, highp {ty} b'
+        helpers.append(f'highp {ty} {fn}({args}, bool c) {{ return c ? b : a; }}')
+        selectors = ['highp float']
+        if ty != 'float': selectors.extend((f'highp {ty}', f'b{ty}'))
+        for selector in selectors:
+            helpers.append(f'highp {ty} {fn}({args}, {selector} c) {{ return mix(a, b, c); }}')
+    return add_glsl_declaration(re.sub(r'\bmix(?=\s*\()', fn, t), '\n'.join(helpers))
+
 def translate(src, stage, key, tmp):
     """GLSL → MSL; returns (msl path, table fields) or an error string"""
     t = src.decode('latin1'); renamed = {}
     v = re.search(r'^[ \t]*#[ \t]*version[ \t]+(\d+)([^\r\n]*)\r?\n?', t, re.M)
     desktop_legacy = bool(v and v.group(1) in ('110', '120', '130'))
     legacy = not v or v.group(1) == '100' or desktop_legacy
-    if legacy:
-        src = promote_legacy(t.replace(v.group(0), '', 1) if v else t, stage, renamed, desktop=desktop_legacy).encode('latin1')
+    if not v:
+        src = ('#version 100\n' + t).encode('latin1')
     elif v and v.group(1) in ('310', '320') and re.match(r'^[ \t]*(?:$|//|/\*)', v.group(2)):
         # GLSL 310/320 exist only in OpenGL ES; NVIDIA accepts them without `es`, while glslang -E requires it.
         src = (t[:v.end(1)] + ' es' + t[v.end(1):]).encode('latin1')
@@ -669,14 +708,21 @@ def translate(src, stage, key, tmp):
     r = subprocess.run(['glslangValidator', '-E', '-S', stage, g + '.in'], capture_output=True, text=True)
     if r.returncode: return 'glslang -E: ' + ' | '.join(l for l in (r.stdout + r.stderr).splitlines() if 'ERROR' in l and 'compilation' not in l)[:400]
     pre = r.stdout[r.stdout.find('#version'):]   # warnings come first
-    # Vulkan SPIR-V requires GLSL ES 3.10. Expand macros under the game's
-    # original version before raising the version used by the compiler.
-    pre = re.sub(r'^#version[ \t]+300[ \t]+es\b', '#version 310 es', pre, count=1)
-    if legacy: pre = strip_legacy_precision(pre, desktop=desktop_legacy)
-    if desktop_legacy: pre = legacy_desktop_io(pre, stage)
+    # Expand macros under the game's original version before raising the version used by the compiler
+    # (e.g. `#if (__VERSION__ >= 130)` in desktop GLSL 1.10 must stay on the 1.10 branch the game runs).
+    if legacy:
+        pre = promote_legacy(re.sub(r'^#version[^\r\n]*\r?\n?', '', pre, count=1), stage, renamed, desktop=desktop_legacy)
+        if stage == 'frag': pre = lower_legacy_frag_color(pre)
+        pre = strip_legacy_precision(pre, desktop=desktop_legacy)
+        if desktop_legacy: pre = legacy_desktop_io(pre, stage)
+    else:
+        pre = re.sub(r'^#version[ \t]+300[ \t]+es\b', '#version 310 es', pre, count=1)
     fixed = fixups(pre, stage, renamed, desktop_legacy=desktop_legacy)
     open(g, 'w').write(fixed)
     r = subprocess.run(['glslangValidator', '-V', '-R', '--aml', '--amb', '-q', '-S', stage, g, '-o', spv], capture_output=True, text=True)
+    if r.returncode and "'mix' : no matching overloaded function" in (r.stdout + r.stderr):
+        with open(g, 'w') as out: out.write(scalar_bool_mix(fixed))
+        r = subprocess.run(r.args, capture_output=True, text=True)
     if r.returncode: return 'glslang: ' + ' | '.join(l for l in (r.stdout + r.stderr).splitlines() if 'ERROR' in l and 'compilation' not in l)[:400]
     active = active_default_uniforms(r.stdout)
     if active is None: return 'glslang: could not read active uniform reflection'
