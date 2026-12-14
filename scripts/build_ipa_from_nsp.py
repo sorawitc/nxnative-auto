@@ -1336,7 +1336,11 @@ def derive_profile(g, pdir, ver, d, mods, app=None, shader_only=False, *, nup_la
     its main has no state page, so a cap of 30 or 60 would present every vsync while the game steps 1/30 s per frame (double speed). Returns the version's display version"""
     if pdir.resolve() == g.dir.resolve():   # the delete below would take the files the copy reads; main never takes this script's own profiles as registered ones (own_profile_folders)
         raise BuildError(f'game profile {g.id} would be derived onto its own folder {g.dir}')
-    src = sorted(p for p in g.dir.iterdir() if p.is_file() and (p.name not in DERIVED_SKIP or shader_only and p.name == 'gl_capture.tsv'))
+    # nxnative-auto: the run-time GLSL list stays too when this version's main is a build the profile registers (the same code under another title ID: Naruto Storm Connections'
+    # 0100FA10190A0000 release of 0100D2D0190A4000's 1.7.1): that main puts together the same shaders, and without the list the GL capture never runs and the app has no GL library
+    _bid = build_id(d / 'ExeFS/main') if (d / 'ExeFS/main').exists() else None
+    keep_gl = shader_only or bool(_bid and any(b.get('main') == _bid for b in g.builds().values()))
+    src = sorted(p for p in g.dir.iterdir() if p.is_file() and (p.name not in DERIVED_SKIP or keep_gl and p.name == 'gl_capture.tsv'))
     # The display version: the package's control data, else the one the profile registers for this main build. A NUP update or a dump carries no control data, and the game asks
     # the host for the version by its main's build ID (hle_sdk16.c GetDisplayVersion, the build rows): a row with ? is what the game then shows (Super Mario Bros. Wonder 1.2.1
     # from an update-only NUP: "Ver. ?" on its title screen, though the profile registers that build as 1.2.1). An unregistered NUP build can use its own numeric label.

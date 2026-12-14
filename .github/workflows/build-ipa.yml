@@ -1168,7 +1168,7 @@ jobs:
             echo "Using: --exefs-mods dm/games/$DM_GAME/mods"
           fi
 
-          if [[ "$DM_GAME" == "0100D2D0190A4000" && -n "${GL_CAPTURE_DIR:-}" ]]; then   # nxnative-auto: Naruto only
+          if [[ ( "$DM_GAME" == "0100D2D0190A4000" || "$DM_GAME" == "0100FA10190A0000" ) && -n "${GL_CAPTURE_DIR:-}" ]]; then   # nxnative-auto: Naruto only (both title IDs of its 1.7.1)
             EXTRA_ARGS+=(--gl-capture "$GL_CAPTURE_DIR")
             echo "Using: --gl-capture $GL_CAPTURE_DIR"
           fi
