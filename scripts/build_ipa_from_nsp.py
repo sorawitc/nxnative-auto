@@ -2841,6 +2841,12 @@ def capture_shaders(repo, d, patched, work, env, logs, g, api, msl=None, aoc=Non
     DOOM 3: each render program converted to GLSL on first use) has the run call the renderer's own finders for every render program instead (idtech4_programs.py, DM_GL_RENDERPROGS)"""
     C = CAPTURES[api]; want, out = capture_wanted(g, api), d / f'{api}_capture'
     PROG.stage(f'{C["name"]} shader capture')
+    seed = os.environ.get('DM_GL_CAPTURE_SEED') if api == 'gl' else None   # nxnative-auto: --gl-capture, a folder captured before (another machine's <version>/gl_capture)
+    if seed and want and not capture_done(out, api) >= want:
+        out.mkdir(parents=True, exist_ok=True)
+        for f in Path(seed).iterdir():
+            if f.is_file() and CAPTURES[api]['key'](f.name): shutil.copy2(f, out / f.name)
+        say(f'GL capture: {len(capture_done(out, api) & want)} of {len(want)} listed shaders from {seed}')
     if want and capture_done(out, api) >= want:
         say(f'reusing the captured run-time shaders: {out}'); PROG.end('reused'); return out
     if api == 'gl': require_glslang(env)
@@ -4250,6 +4256,8 @@ def parse_args(argv):
     ap.add_argument('--acnh-speedfix', type=Path, metavar='DIR', help='opt in to Animal Crossing 60 fps on iOS using a checkout of tmouh/acnh-60fps v1.4.6')
     ap.add_argument('--romfs-overlay', action='append', metavar='DIR', help='iOS: mod folder(s) of game files (each a RomFS root, as DM_ROMFS_OVERLAY takes one) packed into the app and layered over its RomFS, in priority order: the first wins (repeatable or :-separated)')
     ap.add_argument('--exefs-patches', action='append', metavar='DIR', help='folder(s) of Atmosphère/IPSwitch ExeFS code patches (*.ips, *.pchtxt) to bake into modules before rewriting, in priority order (repeatable or :-separated; default: EXEFS_PATCHES / DM_EXEFS_PATCHES)')
+    ap.add_argument('--gl-capture', type=Path, metavar='DIR', help='a folder of run-time GLSL captured before (<version>/gl_capture of another build): copied in before the GL shader '
+                    'capture, which then reuses it when it holds every shader the profile\'s gl_capture.tsv lists instead of booting the game in the Mac host')
     ap.add_argument('--acnh-speedfix-mod', type=Path, metavar='DIR', help='iOS, Animal Crossing: tmouh/acnh-60fps v1.4.6 (a checkout) as a switchable code mod: the launcher offers '
                     '60 fps (SpeedFix) beside the other code mods (--exefs-mods: Ultrawide), instead of the separate 60 fps IPA of --acnh-speedfix')
     ap.add_argument('--exefs-mods', action='append', metavar='DIR', help='folder(s) of ExeFS code mods (dm/tools/exefs_mods.py): <mod>/exefs/<build ID>.ips | .pchtxt; a mod with dm_toggle.txt '
@@ -4586,6 +4594,11 @@ def _main(args, cleanup):
     emods = [str(Path(d).expanduser().resolve()) for item in (getattr(args, 'exefs_mods', None) or []) for d in exefs_patch.split_dirs(item)]
     for d in emods:
         if not Path(d).is_dir(): raise BuildError(f'--exefs-mods folder does not exist: {d}')
+    glc = getattr(args, 'gl_capture', None)   # nxnative-auto: --gl-capture
+    if glc is not None:
+        glc = glc.expanduser().resolve()
+        if not glc.is_dir(): raise BuildError(f'--gl-capture folder does not exist: {glc}')
+        os.environ['DM_GL_CAPTURE_SEED'] = str(glc); say(f'GL capture seed: {glc}')
     sf60 = getattr(args, 'acnh_speedfix_mod', None)
     if sf60 is not None:
         sf60 = sf60.expanduser().resolve()

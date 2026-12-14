@@ -168,6 +168,7 @@ jobs:
           UPDATE_URL: ${{ secrets.Update_URL }}
           DLC_URL: ${{ secrets.DLC_URL }}
           KEYS_URL: ${{ secrets.Keys_URL }}
+          GL_CAPTURE_URL: ${{ secrets.GL_CAPTURE_URL }}
         shell: bash
         run: |
           set -euo pipefail
@@ -645,6 +646,18 @@ jobs:
             download_file "$DLC_URL" "$WORK/dlc.download"
           else
             echo "No DLC_URL configured; continuing without DLC."
+          fi
+          # nxnative-auto: Naruto Storm Connections only (0100D2D0190A4000): its run-time GLSL captured on another machine (<version>/gl_capture, zipped), so the
+          # build reuses it instead of booting the game on this runner. Downloaded when the secret is set; passed to the build only for that game
+          if [[ -n "${GL_CAPTURE_URL:-}" ]]; then
+            download_file "$GL_CAPTURE_URL" "$WORK/gl_capture.download"
+            mkdir -p "$RUNNER_TEMP/gl_capture.unpack"
+            unar -q -o "$RUNNER_TEMP/gl_capture.unpack" "$WORK/gl_capture.download"
+            rm -f "$WORK/gl_capture.download"
+            SEED="$(find "$RUNNER_TEMP/gl_capture.unpack" -type f \( -name '*.vert' -o -name '*.frag' \) -print -quit)"
+            if [[ -z "$SEED" ]]; then echo "::error::GL_CAPTURE_URL holds no .vert / .frag files"; exit 1; fi
+            echo "GL_CAPTURE_DIR=$(dirname "$SEED")" >> "$GITHUB_ENV"
+            echo "GL capture: $(ls "$(dirname "$SEED")" | wc -l) files"
           fi
 
           chmod 600 "$WORK/prod.keys"
@@ -1155,6 +1168,10 @@ jobs:
             echo "Using: --exefs-mods dm/games/$DM_GAME/mods"
           fi
 
+          if [[ "$DM_GAME" == "0100D2D0190A4000" && -n "${GL_CAPTURE_DIR:-}" ]]; then   # nxnative-auto: Naruto only
+            EXTRA_ARGS+=(--gl-capture "$GL_CAPTURE_DIR")
+            echo "Using: --gl-capture $GL_CAPTURE_DIR"
+          fi
           if [[ "$DM_GAME" == "01006F8002326000" && "${{ inputs.acnh_60fps }}" == "true" ]]; then
             git clone --quiet --depth 1 --branch v1.4.6 https://github.com/tmouh/acnh-60fps "$RUNNER_TEMP/acnh-60fps"
             EXTRA_ARGS+=(--acnh-speedfix-mod "$RUNNER_TEMP/acnh-60fps")
