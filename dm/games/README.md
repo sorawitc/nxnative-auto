@@ -325,6 +325,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Library Of Ruina](0100E7A019246000/README.md) | `0100E7A019246000` | 1.03 (provisional Mac profile) | 15.3.2 | Unity 2021.3.19f1 IL2CPP, FMOD | NVN | — |
 | [Lies of P: Complete Edition](0400F0E024D46000/README.md) | `0400F0E024D46000` | 1.13.0 (Switch 2, Mac opening verified) | 20.5.21 (Ounce) | Unreal Engine 4.27, Bink 2, NintendoSDK_movie | NVN2 | — |
 | [Life is Strange 2](0100FD101186C000/README.md) | `0100FD101186C000` | 1.1.0 (Mac opening verified) | 13.3.0 | Unreal Engine 4.26, Wwise, CRIWARE | NVN | [60 fps target](0100FD101186C000/README.md#frame-rate) |
+| [Life is Strange: Before the Storm Remastered](010008501186E000/README.md) | `010008501186E000` | 1.0 (Mac opening verified) | 13.3.5 | Unity 2019.4.36f1 IL2CPP, CRIWARE | NVN | — |
 | [Life is Strange: Double Exposure](0100B2301F4A8000/README.md) | `0100B2301F4A8000` | 1.0.3 (Mac gameplay verified) | 18.3.2 | Unreal Engine 5, Wwise, NintendoSDK_movie | NVN | [60 fps target](0100B2301F4A8000/README.md#frame-rate) |
 | [LIMBO](01009C8009026000/README.md) | `01009C8009026000` | 1.0.3 (Mac opening verified) | 14.3.1 | Playdead's engine, Wwise | OpenGL | — |
 | [Little Nightmares](01002FC00412C000/README.md) | `01002FC00412C000` | 1.0.4 (Mac tested) | 3.5.1 | Unreal Engine 4 | NVN | — |
@@ -360,6 +361,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Metroid Prime 4: Beyond](010019A01E2F2000/README.md) | `010019A01E2F2000` | 1.1.0 | 19.3.15 | Retro Studios' engine | NVN | — |
 | [Metroid Prime 4: Beyond – Nintendo Switch 2 Edition](040019A01E2F2001/README.md) | `040019A01E2F2001` | 1.1.0 (Switch 2, Mac Tanamaar tested) | 19.3.15 (Ounce) | Retro Studios' engine | NVN2 | — |
 | [Metroid Prime Remastered](010012101468C000/README.md) | `010012101468C000` | 1.0.0 (base) | 12.3.1 | Retro Studios' engine | NVN | — |
+| [Mewgenics](04009B802881A000/README.md) | `04009B802881A000` | 1.1.21220 (Switch 2, Mac opening verified) | 21.4.4 (Ounce) | Glaiel Engine (SDL3 SDL_GPU) | Vulkan | — |
 | [Mina the Hollower](0100DCD01F306000/README.md) | `0100DCD01F306000` | 1.0.6 | 21.4.3 | Yacht Club Games' engine | NVN | — |
 | [Mina the Hollower – Nintendo Switch 2 Edition](0400DCD01F306000/README.md) | `0400DCD01F306000` | 1.0.5 (Switch 2, Mac ship deck tested) | 21.4.3 (Ounce) | Yacht Club Games' engine | NVN2 | — |
 | [Minecraft Dungeons](01006C100EC08000/README.md) | `01006C100EC08000` | 1.17.0.0 (Mac offline opening checked) | 7.7.0 | Unreal Engine 4.22 | NVN | [60 fps target](01006C100EC08000/README.md#frame-rate) |
@@ -728,6 +730,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | `modules` | Code modules rewritten and loaded, in load order. `rtld` is replaced by the host. A game whose versions differ in modules lists them all (Mario Kart World: `main subsdk0 subsdk1 sdk`, the base game has no `subsdk1`): each `build` row names its own, the host loads the modules of the row of `main`'s build (`main.c` `profile_modules`; all of `modules` for a build with no row), `build_ipa.sh` packs the same (`game.py modules`), and the NSP script rewrites the ones the packed version's ExeFS holds. A module a row names that `modules` does not list stays unloaded (Hades' `subsdk0` and `subsdk1`) |
 | `romfs_marker` | A path that must exist in the RomFS; empty checks the directory itself for a program without a data section (ANIMAL WELL) |
 | `shaderless` | `on` for a registered program that never renders, such as the BLUE REFLECTION Quartet dispatcher. Its build omits the program's shader library. Rendering siblings still build their own libraries. |
+| `graphics` | Optional explicit graphics API (`vulkan`, `nvn`, or `gl`) for a binary that links multiple complete graphics backends and ships multiple shader sets where static file inspection is ambiguous (Mewgenics links both `SDL_GPU NVN2` and `SDL_GPU Vulkan` and ships both `shaders/nvn` and `shaders/spirv`). Omitted uses `profile_guess.py` auto-detection. |
 | `zip_store` | Extensions the IPA stores without compressing |
 | `glslc_capture_route` | Optional GLSLC capture route for a game that compiles shaders after interactive setup. The tab-separated columns are the time limit in seconds, `DM_KEYS` steps, and optional `DM_KBD` text. The run uses a disposable save. A route that captures no GLSLC outputs fails the build. |
 | `nro_optional` | SHA-256 hashes of registered NROs known to be absent from the supplied files and unnecessary for the tested route. The packer does not wait for them in its boot capture. An NRO with that hash is still collected if present. |
