@@ -3763,7 +3763,10 @@ static int window_interval(const win_t *o) { present_cfg(o); if (!g_display_mode
 // The acquire's wait for the display link: the present interval's vsyncs (60 Hz units), or with VRR / present_interval display above 60 Hz (DM_PRESENT_HZ=120 on a 120 Hz link,
 // DM_PRESENT_LINK=2) one tick of the present rate, as many link ticks as that takes. Before, a 120 Hz link waited two ticks per frame there, and display mode never went past 60 fps
 static int g_link_hz_was, g_link_rate_was, g_link_rem;   // protected by acq_mu
-static int link_target_hz(void) { if (native_120()) return 120; int v = nvn_vrr_fps(); return v ? v : g_display_mode && !fps_present_cap() && g_hz > 60 ? g_hz : 0; }
+// nxnative-auto: display mode below 60 Hz too (DM_PRESENT_HZ=45, ACNH's 45 fps SpeedFix code mod, dm/tools/acnh60_mod.py). Only g_hz > 60 was taken here, so 45 fell back to
+// one frame per link tick: 60 fps, the game's 45 fps logic sped up. The fractional ticks below pace it (2, 3, 3 ticks of the 120 Hz link; 1, 1, 2 of the 60 Hz one)
+int nvn_display_hz_below_60(void) { return g_display_mode && !fps_present_cap() && g_hz > 0 && g_hz < 60 ? g_hz : 0; }
+static int link_target_hz(void) { if (native_120()) return 120; int v = nvn_vrr_fps(); return v ? v : g_display_mode && !fps_present_cap() && (g_hz > 60 || nvn_display_hz_below_60()) ? g_hz : 0; }
 static int link_ready(const win_t *o) {
     if (fps_high() || fstep_t120()) { int t = (present_itv(o) * mtl_link_rate() + 119) / 120; return mtl_link_ready_ticks(t < 1 ? 1 : t); }
     int hz = link_target_hz(), rate = mtl_link_rate();

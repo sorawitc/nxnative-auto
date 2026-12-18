@@ -36534,6 +36534,7 @@ static void link_sync(void) {   // Called every frame by the game's present thre
     static int gvrr_was; int gvrr = !g_present_link_env && want == 1 && mtl_vrr_fps() > 0 && front_screen_max_fps() >= 120;
     if (gvrr != gvrr_was) { gvrr_was = gvrr; MLOG("display link: %s (frame %llu)", gvrr ? "120 Hz for the game's VRR rate (DM_PRESENT_LINK=1 keeps 60 Hz)" : "60 Hz again (game VRR cleared or screen below 120 Hz)", (unsigned long long)atomic_load(&g_cur_frame)); }
     if (gvrr) want = 2;
+    { int nvn_display_hz_below_60(void); if (!g_present_link_env && want == 1 && nvn_display_hz_below_60() && front_screen_max_fps() >= 120) want = 2; }   // nxnative-auto: 45 fps (hle_nvn.c link_target_hz) on the 120 Hz link, 25 / 25 / 16.7 ms rather than 16.7 / 16.7 / 33.3
     // The screen's rate changed (switched by front_screen_match, or another screen): the range again, virtual ticks or none. Taken only once the link object exists, so a change
     // while its thread starts (after link_main read the rate) is not lost
     static int hz_was; int hz = front_screen_max_fps(); CAMetalDisplayLink *lk = g_link;
