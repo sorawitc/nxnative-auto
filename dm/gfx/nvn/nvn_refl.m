@@ -109,6 +109,12 @@ int nvn_refl_from_json(NSDictionary *j, nvn_refl *o, char *err, int errlen) {
             else if ([k isEqualToString:@DMSH_KIND_IMG_UBO]) { r->kind = NVN_RB_IMGU; dummy_kind(b[@"msl_type"], &r->dtt, &r->dpf); r->off = (uint16_t)[b[@"off"] intValue]; o->bindless = 1;
                 r->img_rd = [ty isKindOfClass:[NSString class]] && [ty containsString:@"access::read_write"];
                 r->rw = r->img_rd || ([ty isKindOfClass:[NSString class]] && [ty containsString:@"access::write"]); r->atom = [b[@"atomic"] boolValue] ? ([ty isKindOfClass:[NSString class]] && [ty containsString:@"<ulong"] ? 2 : 1) : 0; }   // 2: 64-bit atomics (texture2d<ulong>)
+            else if ([k isEqualToString:@DMSH_KIND_IMG_PUSH]) {
+                int off = [b[@"off"] intValue];
+                if (off < 0 || off + 4 > DMSH_PUSH_BLOCKS * DMSH_PUSH_SIZE) FAIL("B binding %s: push constant image offset %#x out of range", nm.UTF8String, off);
+                r->kind = NVN_RB_IMGQ; dummy_kind(b[@"msl_type"], &r->dtt, &r->dpf); r->off = (uint16_t)off; o->bindless = 1;
+                r->img_rd = [ty isKindOfClass:[NSString class]] && [ty containsString:@"access::read_write"];
+                r->rw = r->img_rd || ([ty isKindOfClass:[NSString class]] && [ty containsString:@"access::write"]); r->atom = [b[@"atomic"] boolValue] ? ([ty isKindOfClass:[NSString class]] && [ty containsString:@"<ulong"] ? 2 : 1) : 0; }
             else if ([k isEqualToString:@DMSH_KIND_TBUF_UBO]) { r->kind = NVN_RB_TBUFU; uint8_t tt; dummy_kind(b[@"msl_type"], &tt, &r->dpf); r->off = (uint16_t)[b[@"off"] intValue]; o->bindless = 1;
                 if (b[@"soff"]) { r->soff = (uint16_t)([b[@"soff"] intValue] + 1); r->sreg = (uint8_t)[b[@"sreg"] intValue]; } }
             else if ([k isEqualToString:@DMSH_KIND_SBUF]) { r->kind = NVN_RB_SBUFP; r->rw = sbuf_rw(b); }
@@ -149,7 +155,7 @@ int nvn_refl_from_json(NSDictionary *j, nvn_refl *o, char *err, int errlen) {
             id tx = b[@"tbx"];   // a buffer image's or buffer texture's index; rows also take a logical-width group after their leads
             if (tx) { int x = [tx intValue], arr = r->kind == NVN_RB_TEXA || r->kind == NVN_RB_TEXD, rows = r->f1d && r->dtt == MTLTextureType2D;
                 int count = (r->n ? r->n : 1) * (rows ? 2 : 1);
-                if (x < 0 || x + count > DMSH_TBIAS_SLOTS || (r->kind != NVN_RB_IMG && r->kind != NVN_RB_IMGU && r->kind != NVN_RB_TBUF && r->kind != NVN_RB_TBUFU &&
+                if (x < 0 || x + count > DMSH_TBIAS_SLOTS || (r->kind != NVN_RB_IMG && r->kind != NVN_RB_IMGU && r->kind != NVN_RB_IMGQ && r->kind != NVN_RB_TBUF && r->kind != NVN_RB_TBUFU &&
                                                                             !(arr && r->dtt == (uint8_t)MTLTextureTypeTextureBuffer) && !rows))
                     FAIL("B binding %s: offset table index %d of a binding that is not an image or buffer texture, nor buffer rows", nm.UTF8String, x);
                 r->tbx = (uint16_t)(x + 1); }
@@ -210,17 +216,18 @@ int nvn_refl_from_json(NSDictionary *j, nvn_refl *o, char *err, int errlen) {
         }
         NSDictionary *vin = j[@"vin"];   // shadow inputs of the <key>_bv library (dmsh_vin.py): per input, the Metal attribute index of its float / other-sign declaration
         if ([vin isKindOfClass:[NSDictionary class]]) {
-            uint32_t used = 0;
+            uint32_t used = 0, sh_used = 0;
+            for (int i = 0; i < o->nv; i++) if (o->v[i].loc < 31) used |= 1u << o->v[i].loc;
             for (NSDictionary *e in vin[@"shadow"]) {
                 int loc = [e[@"location"] intValue], v = 0;
                 while (v < o->nv && o->v[v].loc != loc) v++;
-                if (v == o->nv || o->v[v].ct == NVN_CT_FLOAT) FAIL("shadow input for location %d, which is not an integer input", loc);
+                if (v == o->nv || loc >= 31 || o->v[v].ct == NVN_CT_FLOAT) FAIL("shadow input for location %d, which is not a 0-30 integer input", loc);
                 const struct { NSString *k; int ct; } T[3] = { { @"float", NVN_CT_FLOAT }, { @"sint", NVN_CT_INT }, { @"uint", NVN_CT_UINT } };
                 for (int q = 0; q < 3; q++) { id x = e[T[q].k]; if (!x) continue; int idx = [x intValue];
-                    if (idx < 16 || idx > 30 || used >> idx & 1 || T[q].ct == o->v[v].ct) FAIL("shadow input %s of location %d at attribute %d: out of 16-30, used twice or of the input's own type", T[q].k.UTF8String, loc, idx);
-                    used |= 1u << idx; o->v[v].sh[T[q].ct] = (uint8_t)idx; }
+                    if (idx < 0 || idx > 30 || used >> idx & 1 || T[q].ct == o->v[v].ct) FAIL("shadow input %s of location %d at attribute %d: out of 0-30, collides or of the input's own type", T[q].k.UTF8String, loc, idx);
+                    used |= 1u << idx; sh_used |= 1u << idx; o->v[v].sh[T[q].ct] = (uint8_t)idx; }
             }
-            o->has_vin = used != 0;
+            o->has_vin = sh_used != 0;
         }
         NSDictionary *ra = j[@"raster"];
         o->pos_attr = -1; o->may_discard = 1; o->writes_smask = 1;
